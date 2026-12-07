@@ -6,13 +6,13 @@ import time
 
 from PySide6.QtCore import (QAbstractTableModel, QMimeData, QModelIndex, QSettings, Qt,
                             QUrl, Signal)
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileIconProvider,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QToolButton,
                                QTreeView, QVBoxLayout, QWidget)
 
 from ..endpoint import browse_call
 from ..fmt import fmt_bytes
+from .theme import muted_color, set_dim_selection, set_text_kind
 from .util import run_async
 
 MIME = "application/x-rcommander-items"
@@ -86,7 +86,7 @@ class FileModel(QAbstractTableModel):
         elif role == Qt.TextAlignmentRole and c == 1:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         elif role == Qt.ForegroundRole and e["name"].startswith(".") and e["type"] != "up":
-            return QColor("#888")
+            return muted_color()
         elif role == Qt.ToolTipRole and e.get("partial"):
             return ("transfer in progress (or interrupted): renamed to "
                     f"{e['name'][1:-len('.rcpart')]} when complete")
@@ -395,7 +395,7 @@ class Panel(QWidget):
 
     # -- status --------------------------------------------------------------
     def _set_status(self, text, error=False):
-        self.status.setStyleSheet("color: #c33;" if error else "")
+        set_text_kind(self.status, "error" if error else None)
         self.status.setText(text)
 
     def _update_status(self):
@@ -410,4 +410,4 @@ class Panel(QWidget):
         self._set_status(txt)
 
     def set_active(self, active):
-        self.view.setStyleSheet("" if active else "QTreeView { selection-background-color: #8899aa; }")
+        set_dim_selection(self.view, not active)

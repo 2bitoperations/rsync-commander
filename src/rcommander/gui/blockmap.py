@@ -1,23 +1,21 @@
 """Grid of blocks for one file, colored by state; active blocks fill up live."""
 
 from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QImage, QPainter, QPalette
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolTip, QWidget
 
 from .. import engine
 from ..fmt import fmt_bytes
+from .theme import block_color
 
-COLORS = {
-    engine.B_UNKNOWN: QColor("#3a3f47"),   # not yet compared
-    engine.B_PENDING: QColor("#6b7280"),   # needs sending
-    engine.B_HASHING: QColor("#a78bfa"),   # being checksummed
-    engine.B_SAME:    QColor("#2f6f4f"),   # verified identical, skipped
-    engine.B_ACTIVE:  QColor("#f59e0b"),   # in flight
-    engine.B_DONE:    QColor("#22c55e"),   # sent + verified
-    engine.B_FAILED:  QColor("#ef4444"),
-}
+# Block colours (theme.block_color) depend on light/dark, so they are looked
+# up at paint time: unchecked, pending, checksumming, identical (skipped),
+# in flight, sent + verified, failed.
 EMPTY = 7   # padding after the last cell: transparent
-COLOR_TABLE = [COLORS[i].rgba() for i in range(7)] + [0]
+
+
+def color_table(palette):
+    return [block_color(i, palette).rgba() for i in range(7)] + [0]
 LEGEND = [(engine.B_UNKNOWN, "unchecked"), (engine.B_HASHING, "checksumming"),
           (engine.B_SAME, "identical"), (engine.B_PENDING, "pending"),
           (engine.B_ACTIVE, "transferring"), (engine.B_DONE, "sent"),
@@ -99,7 +97,7 @@ class BlockMap(QWidget):
     def paintEvent(self, ev):
         if not self.blocks:
             p = QPainter(self)
-            p.setPen(QColor("#888"))
+            p.setPen(self.palette().color(QPalette.PlaceholderText))
             p.drawText(self.rect(), Qt.AlignCenter, "select a file to see its blocks")
             return
         cols, c, per = self.cols, self.cell, self.per
@@ -109,7 +107,7 @@ class BlockMap(QWidget):
         # tens of thousands of cells cost about as much as a handful.
         buf = cells + bytes([EMPTY]) * (rows * cols - len(cells))
         img = QImage(buf, cols, rows, cols, QImage.Format_Indexed8)
-        img.setColorTable(COLOR_TABLE)
+        img.setColorTable(color_table(self.palette()))
         p = QPainter(self)
         p.drawImage(QRect(0, 0, cols * c, rows * c), img)
         gap = 1 if c >= 5 else 0
@@ -123,11 +121,11 @@ class BlockMap(QWidget):
             i = cells.find(engine.B_ACTIVE)
             while i >= 0:
                 x, y = (i % cols) * c, (i // cols) * c
-                p.fillRect(QRect(x, y, c - gap, c - gap), COLORS[engine.B_PENDING])
+                p.fillRect(QRect(x, y, c - gap, c - gap), block_color(engine.B_PENDING, self.palette()))
                 blen = min(self.bs, self.size - i * self.bs) or 1
                 frac = min(1.0, self.progress.get(i, 0) / blen)
                 hh = int(round((c - gap) * frac))
-                p.fillRect(QRect(x, y + (c - gap) - hh, c - gap, hh), COLORS[engine.B_ACTIVE])
+                p.fillRect(QRect(x, y + (c - gap) - hh, c - gap, hh), block_color(engine.B_ACTIVE, self.palette()))
                 i = cells.find(engine.B_ACTIVE, i + 1)
 
     def mouseMoveEvent(self, ev):
@@ -153,14 +151,24 @@ class BlockMap(QWidget):
             QToolTip.hideText()
 
 
+class Swatch(QWidget):
+    """A legend square in a block colour; repaints with the palette."""
+
+    def __init__(self, state):
+        super().__init__()
+        self.state = state
+        self.setFixedSize(10, 10)
+
+    def paintEvent(self, ev):
+        QPainter(self).fillRect(self.rect(), block_color(self.state, self.palette()))
+
+
 def legend_widget():
     w = QWidget()
     lay = QHBoxLayout(w)
     lay.setContentsMargins(0, 0, 0, 0)
     for st, name in LEGEND:
-        sw = QLabel()
-        sw.setFixedSize(10, 10)
-        sw.setStyleSheet(f"background: {COLORS[st].name()};")
+        sw = Swatch(st)
         lay.addWidget(sw)
         lay.addWidget(QLabel(name))
         lay.addSpacing(8)

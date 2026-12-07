@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF, QRectF, Qt,
                             QTimer, Signal)
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QProgressBar, QPushButton,
                                QSplitter, QStyle, QStyledItemDelegate,
@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout,
 
 from .. import engine
 from ..fmt import fmt_bytes, fmt_dur
-from .blockmap import COLORS, BlockMap, legend_widget
+from .blockmap import BlockMap, legend_widget
+from .theme import block_color, muted_color, set_text_kind, status_color
 
 
 class JobManager(QObject):
@@ -57,17 +58,19 @@ class JobManager(QObject):
                      (engine.J_DONE, engine.J_FAILED, engine.J_CANCELLED)]
 
 
-SEG_SAME = COLORS[engine.B_SAME]       # identical: verified, not sent
-SEG_DONE = COLORS[engine.B_DONE]       # sent + verified
-SEG_ACTIVE = COLORS[engine.B_ACTIVE]   # in flight
-TRACK = QColor("#3a3f47")
+# Progress-bar segments are block states; the delegate looks up their colours
+# when painting, so the bars follow light/dark changes.
+SEG_SAME = engine.B_SAME       # identical: verified, not sent
+SEG_DONE = engine.B_DONE       # sent + verified
+SEG_ACTIVE = engine.B_ACTIVE   # in flight
+TRACK = engine.B_UNKNOWN
 
 
 class ProgressDelegate(QStyledItemDelegate):
     """Draws a stacked bar ourselves. The native style's CE_ProgressBar ignores
     the cell rect on macOS and paints a stray line at the top of the view.
 
-    Item data (Qt.UserRole): {"segs": [(fraction, QColor), ...], "text": str}.
+    Item data (Qt.UserRole): {"segs": [(fraction, block state), ...], "text": str}.
     The segments use the block-map colours, so a file's bar summarises its block map.
     """
 
@@ -83,12 +86,13 @@ class ProgressDelegate(QStyledItemDelegate):
         path = QPainterPath()
         path.addRoundedRect(r, 4, 4)
         painter.setClipPath(path)
-        painter.fillRect(r, TRACK)
+        pal = option.palette
+        painter.fillRect(r, block_color(TRACK, pal))
         x = r.left()
-        for frac, color in v["segs"]:
+        for frac, state in v["segs"]:
             w = max(0.0, min(1.0, frac)) * r.width()
             if w > 0:
-                painter.fillRect(QRectF(x, r.top(), w, r.height()), color)
+                painter.fillRect(QRectF(x, r.top(), w, r.height()), block_color(state, pal))
                 x += w
         painter.setClipping(False)
         text = v.get("text")
@@ -96,9 +100,13 @@ class ProgressDelegate(QStyledItemDelegate):
             f = painter.font()
             f.setPointSizeF(max(8.0, f.pointSizeF() * 0.9))
             painter.setFont(f)
-            painter.setPen(QColor(0, 0, 0, 160))
+            # text in the palette's text colour over a base-coloured shadow:
+            # legible on any segment in both light and dark schemes
+            shadow = QColor(pal.color(QPalette.Base))
+            shadow.setAlpha(160)
+            painter.setPen(shadow)
             painter.drawText(r.translated(1, 1), Qt.AlignCenter, text)
-            painter.setPen(QColor("white"))
+            painter.setPen(pal.color(QPalette.Text))
             painter.drawText(r, Qt.AlignCenter, text)
         painter.restore()
 
@@ -111,9 +119,6 @@ class SparkDelegate(QStyledItemDelegate):
 
     WINDOW = 60       # samples shown (x WORKER_SAMPLE = 30 s)
     MIN_POINTS = 20   # don't stretch fewer samples than this across the width
-    LINE = QColor("#a78bfa")
-    FILL_TOP = QColor(167, 139, 250, 150)
-    FILL_BOTTOM = QColor(167, 139, 250, 25)
 
     def paint(self, painter, option, index):
         v = index.data(Qt.UserRole)
@@ -121,8 +126,10 @@ class SparkDelegate(QStyledItemDelegate):
             return super().paint(painter, option, index)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        if option.state & QStyle.State_Selected:
-            painter.fillRect(option.rect, option.palette.highlight())
+        pal = option.palette
+        selected = bool(option.state & QStyle.State_Selected)
+        if selected:
+            painter.fillRect(option.rect, pal.highlight())
         cell = QRectF(option.rect).adjusted(4, 3, -4, -3)
         text = f"{fmt_bytes(v['rate'])}/s"
         f = painter.font()
@@ -130,7 +137,9 @@ class SparkDelegate(QStyledItemDelegate):
         painter.setFont(f)
         tw = painter.fontMetrics().horizontalAdvance("999.9 MiB/s") + 8
         r = cell.adjusted(0, 0, -tw, 0)                 # graph area; label to its right
-        painter.fillRect(r, QColor(255, 255, 255, 12))
+        well = QColor(pal.color(QPalette.Text))
+        well.setAlpha(14)
+        painter.fillRect(r, well)
         hist, vmax = v["hist"][-self.WINDOW:], v["vmax"] or 1.0
         if len(hist) >= 2:
             # fill the width once there are MIN_POINTS samples, then scroll
@@ -144,24 +153,28 @@ class SparkDelegate(QStyledItemDelegate):
             area.lineTo(QPointF(pts[-1].x(), r.bottom()))
             area.closeSubpath()
             g = QLinearGradient(0, r.top(), 0, r.bottom())
-            g.setColorAt(0, self.FILL_TOP)
-            g.setColorAt(1, self.FILL_BOTTOM)
+            line_c = status_color("hashing", pal)
+            top, bottom = QColor(line_c), QColor(line_c)
+            top.setAlpha(150)
+            bottom.setAlpha(25)
+            g.setColorAt(0, top)
+            g.setColorAt(1, bottom)
             painter.fillPath(area, g)
             line = QPainterPath(pts[0])
             for p in pts[1:]:
                 line.lineTo(p)
-            painter.setPen(QPen(self.LINE, 1.5))
+            painter.setPen(QPen(line_c, 1.5))
             painter.drawPath(line)
-        painter.setPen(QColor("white"))
+        painter.setPen(pal.color(QPalette.HighlightedText if selected else QPalette.Text))
         painter.drawText(cell, Qt.AlignRight | Qt.AlignVCenter, text)
         painter.restore()
 
 
 class FilesModel(QAbstractTableModel):
     COLS = ("File", "Size", "State", "Progress", "Identical", "Sent", "Blocks")
-    STATE_COLORS = {engine.F_DONE: "#22c55e", engine.F_SKIPPED: "#2f9f6f",
-                    engine.F_FAILED: "#ef4444", engine.F_WORKING: "#f59e0b",
-                    engine.F_PREPARING: "#a78bfa", engine.F_FINALIZING: "#a78bfa"}
+    STATE_COLORS = {engine.F_DONE: "done", engine.F_SKIPPED: "skipped",
+                    engine.F_FAILED: "error", engine.F_WORKING: "active",
+                    engine.F_PREPARING: "hashing", engine.F_FINALIZING: "hashing"}
 
     def __init__(self):
         super().__init__()
@@ -245,7 +258,7 @@ class FilesModel(QAbstractTableModel):
                     f"in flight: {fmt_bytes(moving)}\n"
                     f"of {fmt_bytes(f.size)}")
         elif role == Qt.ForegroundRole and c == 2 and f.state in self.STATE_COLORS:
-            return QColor(self.STATE_COLORS[f.state])
+            return status_color(self.STATE_COLORS[f.state])
         elif role == Qt.ToolTipRole and f.error:
             return f.error
         elif role == Qt.TextAlignmentRole and c in (1, 4, 5, 6):
@@ -302,7 +315,7 @@ class TransfersPane(QWidget):
         for i, (k, label) in enumerate(keys):
             r, c = divmod(i, 2)
             lab = QLabel(label + ":")
-            lab.setStyleSheet("color: #888;")
+            set_text_kind(lab, "muted")
             val = QLabel("–")
             val.setTextInteractionFlags(Qt.TextSelectableByMouse)
             grid.addWidget(lab, r, c * 2)
@@ -346,7 +359,7 @@ class TransfersPane(QWidget):
         self.blockmap = BlockMap()   # scales to fit: no scrolling
         self.blockmap.setMinimumHeight(60)
         self.errors = QLabel()
-        self.errors.setStyleSheet("color: #ef4444;")
+        set_text_kind(self.errors, "error")
         self.errors.setWordWrap(True)
         self.errors.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
@@ -528,9 +541,10 @@ class TransfersPane(QWidget):
                 it.setData(2, Qt.UserRole, None)
                 it.setText(2, "")
             it.setData(3, Qt.UserRole, {"hist": info.hist, "rate": info.rate, "vmax": vmax})
-            it.setForeground(1, QColor("#ef4444") if info.state == "reconnecting"
-                             else QColor("#888") if info.state in ("idle", "stopped")
-                             else QColor(self.palette().text().color()))
+            it.setData(1, Qt.ForegroundRole,
+                       status_color("error") if info.state == "reconnecting"
+                       else muted_color() if info.state in ("idle", "stopped")
+                       else None)   # None: the view's normal text colour
 
     def _fill_map(self, j):
         f = self.cur_file

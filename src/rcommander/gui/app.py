@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
 
 from .. import engine
 from ..endpoint import LocalEndpoint, RemoteEndpoint, browse_call, ssh_config_hosts
+from . import theme
 from .panel import LOCAL, Panel
 from .transfers import JobManager, TransfersPane
 from .util import run_async
@@ -443,6 +444,7 @@ def run():
     app.setApplicationDisplayName(APP_NAME)
     app.setDesktopFileName(APP_NAME)         # Linux: match rsync-commander.desktop
     app.setWindowIcon(app_icon())            # also the macOS Dock / Cmd-Tab icon
+    app._scheme_watcher = theme.follow_system_scheme(app)   # Linux: dark mode via portal
     macos.set_display_name(APP_NAME)         # Dock / Cmd-Tab name instead of "python3.x"
     w = MainWindow()
     w.show()
