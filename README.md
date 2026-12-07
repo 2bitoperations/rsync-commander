@@ -39,6 +39,11 @@ The one binary is the GUI with no arguments and the full CLI with arguments.
 
 From a checkout: `uv run rsync-commander`. Headless boxes can skip Qt with `--no-group gui`.
 
+On Linux, `./install.sh` sets up a checkout in one go. It puts `rsync-commander` on your
+PATH as an editable `uv tool` install, so it always runs this checkout, and adds an
+application-menu launcher with icon. If uv is missing, it offers to install it.
+`--no-gui` installs the CLI only, and `--uninstall` removes everything.
+
 ### Building the installers
 
 `packaging/build_macos.sh` builds the `.app` and `.dmg`, and `packaging/build_linux.sh`
