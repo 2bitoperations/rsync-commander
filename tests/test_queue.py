@@ -308,13 +308,15 @@ def test_concurrent_stress():
     stop = threading.Event()
     observed_max = 0
 
+    worker_rng = random.Random(43)
+
     def worker_finisher():
         nonlocal observed_max
         while not stop.is_set():
             act = q.active_jobs
             observed_max = max(observed_max, len(act))
             if act:
-                rng.choice(act).finish()
+                worker_rng.choice(act).finish()
             else:
                 time.sleep(0.002)
 
@@ -373,11 +375,25 @@ def test_engine_integration(tmp_path):
         if all(j.state in J_TERMINAL for j in jobs):
             done_ev.set()
 
+    gate = threading.Event()
+    for j in jobs[:2]:
+        orig_plan = j._plan
+
+        def gated_plan(_orig=orig_plan):
+            gate.wait(timeout=10)
+            return _orig()
+
+        j._plan = gated_plan
+
     q = engine.JobQueue(max_concurrent=2, on_finished=on_done)
     for j in jobs:
         q.add(j)
-    q.pause(jobs[2])
+    assert jobs[2].state == J_QUEUED
+    assert q.pause(jobs[2]) is True
+    assert jobs[2].state == J_PAUSED
     assert q.resume(jobs[2]) is True
+    assert jobs[2].state == J_QUEUED
+    gate.set()
 
     assert done_ev.wait(timeout=30)
     for i, j in enumerate(jobs):
