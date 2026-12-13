@@ -23,13 +23,13 @@ def _py38():
 class FakeRemote(RemoteEndpoint):
     """Runs the agent over pipes exactly as over ssh, minus ssh. Run under old
     interpreters to prove the agent stays compatible with the boxes we target."""
+    pathmod = os.path
 
     def __init__(self, python, host="fake"):
         super().__init__(host, python=python)
 
     def agent_argv(self):
-        return ["sh", "-c",
-                f"{shlex.quote(self.python)} -u -c {shlex.quote(BOOTSTRAP)} {len(AGENT_SRC)}"]
+        return [self.python, "-E", "-u", "-c", BOOTSTRAP, str(len(AGENT_SRC))]
 
 
 PY38 = _py38()

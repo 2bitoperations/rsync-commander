@@ -12,7 +12,7 @@ import sys
 import time
 
 from . import engine
-from .endpoint import LocalEndpoint, RemoteEndpoint
+from .endpoint import LocalEndpoint, RemoteEndpoint, is_local_spec
 from .fmt import fmt_bytes, fmt_dur
 
 
@@ -20,8 +20,8 @@ PYTHON = "auto"
 
 
 def parse_loc(s, cache):
-    """'host:/path' -> (RemoteEndpoint, path); '/path' -> (LocalEndpoint, path)."""
-    if ":" in s and not s.startswith("/") and not s.startswith("."):
+    """'host:/path' -> (RemoteEndpoint, path); '/path' or 'C:\\path' -> (LocalEndpoint, path)."""
+    if not is_local_spec(s):
         host, path = s.split(":", 1)
         if host not in cache:
             cache[host] = RemoteEndpoint(host, python=PYTHON)

@@ -1,7 +1,6 @@
 """One side of the commander: endpoint picker, path bar and file list."""
 
 import json
-import posixpath
 import time
 
 from PySide6.QtCore import (QAbstractTableModel, QMimeData, QModelIndex, QSettings, Qt,
@@ -80,7 +79,8 @@ class FileModel(QAbstractTableModel):
                     return "<DIR>"
                 return "" if e["type"] == "up" else fmt_bytes(e["size"])
             if c == 2 and e["type"] != "up":
-                return time.strftime("%Y-%m-%d %H:%M", time.localtime(e["mtime_ns"] / 1e9))
+                return "" if not e["mtime_ns"] else time.strftime(
+                    "%Y-%m-%d %H:%M", time.localtime(e["mtime_ns"] / 1e9))
         elif role == Qt.DecorationRole and c == 0:
             return self.dir_icon if e["type"] in ("d", "up") else self.file_icon
         elif role == Qt.TextAlignmentRole and c == 1:
@@ -130,12 +130,15 @@ class FileModel(QAbstractTableModel):
 
     def dropMimeData(self, data, action, row, column, parent):
         target = self.panel.cwd
+        ep = self.panel.endpoint
         if parent.isValid() and row == -1:
             e = self.entries[parent.row()]
             if e["type"] == "d":
                 target = self.panel.join(e["name"])
             elif e["type"] == "up":
-                target = posixpath.dirname(self.panel.cwd.rstrip("/")) or "/"
+                target = ep.parent(self.panel.cwd)
+        if ep.is_windows and ep.normpath(target) == "/":
+            return False
         if data.hasFormat(MIME):
             d = json.loads(bytes(data.data(MIME)).decode())
             src_key, paths = d["ep"], d["paths"]
@@ -147,7 +150,7 @@ class FileModel(QAbstractTableModel):
         if not paths:
             return False
         if src_key == self.panel.ep_key and all(
-                posixpath.dirname(p.rstrip("/")) == target.rstrip("/") or p == target
+                ep.normpath(ep.dirname(p)) == ep.normpath(target) or ep.normpath(p) == ep.normpath(target)
                 for p in paths):
             return False  # dropped onto its own directory
         self.panel.drop_requested.emit(src_key, paths, target)
@@ -234,7 +237,7 @@ class Panel(QWidget):
         self.registry = registry                  # callable key -> Endpoint
         self.auth = auth                          # authenticate(ep), worker thread
         self.ep_key = LOCAL
-        self.cwd = "/"
+        self.cwd = ""
         self.history = {}
         self.settings = QSettings()
         self._gen = 0
@@ -290,7 +293,7 @@ class Panel(QWidget):
         return self.registry(self.ep_key)
 
     def join(self, name):
-        return posixpath.join(self.cwd, name)
+        return self.endpoint.join(self.cwd, name)
 
     def selected_paths(self):
         rows = sorted({i.row() for i in self.view.selectionModel().selectedRows()})
@@ -315,7 +318,7 @@ class Panel(QWidget):
         if self.combo.findText(key) < 0:
             self.combo.addItem(key)
         self.combo.setCurrentText(key)
-        if self.ep_key != key:
+        if self.ep_key != key and self.cwd:
             self.history[self.ep_key] = self.cwd
         self.ep_key = key
         self.settings.setValue(f"{self.name}/endpoint", key)
@@ -338,11 +341,10 @@ class Panel(QWidget):
         run_async(lambda: (self.auth(ep), ep.home())[1], done)
 
     def navigate(self, path, select=None):
-        path = posixpath.normpath(path or "/")
-        if not path.startswith("/"):
-            path = posixpath.normpath(posixpath.join(self.cwd, path))
+        ep = self.endpoint
+        path = ep.resolve_input(path, self.cwd)
         self._gen += 1
-        gen, key, ep = self._gen, self.ep_key, self.endpoint
+        gen, key = self._gen, self.ep_key
         self._set_status(f"listing {path}…")
         old_cwd = self.cwd
 
@@ -355,10 +357,10 @@ class Panel(QWidget):
                 return
             self.cwd = listing["path"]
             self.path_edit.setText(self.cwd)
-            self.model.set_entries(listing["entries"], at_root=self.cwd == "/")
+            self.model.set_entries(listing["entries"], at_root=ep.is_root(self.cwd))
             self.settings.setValue(f"{self.name}/path/{key}", self.cwd)
             self._select_name(select if select else (
-                posixpath.basename(old_cwd) if posixpath.dirname(old_cwd) == self.cwd else None))
+                ep.basename(old_cwd) if old_cwd and ep.parent(old_cwd) == self.cwd else None))
             self._update_status()
 
         run_async(lambda: (self.auth(ep), browse_call(ep, lambda s: s.listdir(path)))[1], done)
@@ -366,10 +368,17 @@ class Panel(QWidget):
     def _select_name(self, name):
         row = 0
         if name:
+            low = name.lower()
+            ci_match = None
             for i, e in enumerate(self.model.entries):
                 if e["name"] == name:
                     row = i
+                    ci_match = None
                     break
+                if self.endpoint.is_windows and ci_match is None and e["name"].lower() == low:
+                    ci_match = i
+            if ci_match is not None:
+                row = ci_match
         idx = self.model.index(row, 0)
         if idx.isValid():
             self.view.setCurrentIndex(idx)
@@ -381,8 +390,8 @@ class Panel(QWidget):
         self.navigate(self.cwd, select=name)
 
     def go_up(self):
-        if self.cwd != "/":
-            self.navigate(posixpath.dirname(self.cwd.rstrip("/")) or "/")
+        if not self.endpoint.is_root(self.cwd):
+            self.navigate(self.endpoint.parent(self.cwd))
 
     def open_index(self, idx):
         if not idx.isValid():

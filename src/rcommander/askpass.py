@@ -16,14 +16,31 @@ Prompt kinds sent to the UI's prompter(prompt, kind) -> str | None:
 
 import json
 import os
+import secrets
 import shlex
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 
 SOCK_ENV = "RC_ASKPASS_SOCK"
+PORT_ENV = "RC_ASKPASS_PORT"
+TOKEN_ENV = "RC_ASKPASS_TOKEN"
+
+
+def _is_msix():
+    """Return True when running inside a packaged MSIX container on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        length = ctypes.c_uint32(0)
+        rc = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)
+        return rc != 15700  # APPMODEL_ERROR_NO_PACKAGE
+    except Exception:
+        return False
 
 
 def prompt_kind(prompt, env=os.environ):
@@ -40,26 +57,56 @@ def prompt_kind(prompt, env=os.environ):
 class AskpassServer:
     def __init__(self, prompter):
         self.prompter = prompter
-        self.dir = tempfile.mkdtemp(prefix="rc-", dir="/tmp")   # 0700
-        self.sock_path = os.path.join(self.dir, "a")
-        self.script = os.path.join(self.dir, "askpass")
         self.prompts = 0
-        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._srv.bind(self.sock_path)
-        self._srv.listen(4)
         self._closed = False
-        if getattr(sys, "frozen", False):
-            cmd = f"exec {shlex.quote(sys.executable)} askpass \"$@\""
+        self._win = sys.platform == "win32"
+        if self._win:
+            if _is_msix():
+                # External ssh.exe cannot read MSIX VFS-redirected %TEMP%; use a real user dir.
+                base = os.path.join(os.path.expanduser("~"), ".rcommander", "tmp")
+                os.makedirs(base, exist_ok=True)
+                self.dir = tempfile.mkdtemp(prefix="rc-", dir=base)
+            else:
+                self.dir = tempfile.mkdtemp(prefix="rc-")
+            self.sock_path = None
+            self._token = secrets.token_hex(16)
+            self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._srv.bind(("127.0.0.1", 0))
+            self._port = self._srv.getsockname()[1]
+            self.script = os.path.join(self.dir, "askpass.cmd")
+            if getattr(sys, "frozen", False):
+                cmd = f'{subprocess.list2cmdline([sys.executable, "askpass"])} %*'
+            else:
+                cmd = f'{subprocess.list2cmdline([sys.executable, "-m", "rcommander.askpass"])} %*'
+            with open(self.script, "w") as f:
+                f.write("@echo off\r\n" + cmd + "\r\n")
         else:
-            cmd = f"exec {shlex.quote(sys.executable)} -m rcommander.askpass \"$@\""
-        with open(self.script, "w") as f:
-            f.write("#!/bin/sh\n" + cmd + "\n")
-        os.chmod(self.script, 0o700)
+            self.dir = tempfile.mkdtemp(prefix="rc-", dir="/tmp")   # 0700
+            self.sock_path = os.path.join(self.dir, "a")
+            self._token = None
+            self._port = None
+            self.script = os.path.join(self.dir, "askpass")
+            self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._srv.bind(self.sock_path)
+            if getattr(sys, "frozen", False):
+                cmd = f"exec {shlex.quote(sys.executable)} askpass \"$@\""
+            else:
+                cmd = f"exec {shlex.quote(sys.executable)} -m rcommander.askpass \"$@\""
+            with open(self.script, "w") as f:
+                f.write("#!/bin/sh\n" + cmd + "\n")
+            os.chmod(self.script, 0o700)
+        self._srv.listen(4)
         threading.Thread(target=self._serve, daemon=True, name="askpass").start()
 
     def env(self):
-        return {"SSH_ASKPASS": self.script, "SSH_ASKPASS_REQUIRE": "force",
-                "DISPLAY": os.environ.get("DISPLAY") or ":0", SOCK_ENV: self.sock_path}
+        e = {"SSH_ASKPASS": self.script, "SSH_ASKPASS_REQUIRE": "force",
+             "DISPLAY": os.environ.get("DISPLAY") or ":0"}
+        if self._win:
+            e[PORT_ENV] = str(self._port)
+            e[TOKEN_ENV] = self._token
+        else:
+            e[SOCK_ENV] = self.sock_path
+        return e
 
     def _serve(self):
         while not self._closed:
@@ -70,6 +117,8 @@ class AskpassServer:
             with conn:
                 try:
                     req = json.loads(conn.makefile("r").readline())
+                    if self._token is not None and req.get("token") != self._token:
+                        continue
                     self.prompts += 1
                     ans = self.prompter(req["prompt"], req["kind"])
                 except Exception:
@@ -93,14 +142,22 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     prompt = argv[0] if argv else ""
     kind = prompt_kind(prompt)
+    port = os.environ.get(PORT_ENV)
     path = os.environ.get(SOCK_ENV)
-    if not path:
+    if not port and not path:
         return 1
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(path)
-        s.sendall((json.dumps({"prompt": prompt, "kind": kind}) + "\n").encode())
-        ans = json.loads(s.makefile("r").readline()).get("answer")
+        if port:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.connect(("127.0.0.1", int(port)))
+            payload = {"prompt": prompt, "kind": kind, "token": os.environ.get(TOKEN_ENV)}
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(path)
+            payload = {"prompt": prompt, "kind": kind}
+        with s:
+            s.sendall((json.dumps(payload) + "\n").encode())
+            ans = json.loads(s.makefile("r").readline()).get("answer")
     except (OSError, ValueError):
         return 1
     if ans is None or (kind == "confirm" and not ans):

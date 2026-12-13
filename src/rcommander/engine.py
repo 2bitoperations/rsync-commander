@@ -19,6 +19,7 @@ files and resumes from the partial.
 
 import collections
 import itertools
+import os
 import posixpath
 import threading
 import time
@@ -36,9 +37,9 @@ F_QUEUED, F_PREPARING, F_WORKING, F_FINALIZING, F_DONE, F_SKIPPED, F_FAILED = ra
 F_NAMES = ["queued", "preparing", "working", "finalizing", "done", "up to date", "failed"]
 F_TERMINAL = (F_DONE, F_SKIPPED, F_FAILED)
 
-# Job states.
-J_PLANNING, J_RUNNING, J_PAUSED, J_DONE, J_FAILED, J_CANCELLED = range(6)
-J_NAMES = ["planning", "running", "paused", "done", "done with errors", "cancelled"]
+# Job states (re-exported from .queue).
+from .queue import (J_CANCELLED, J_DONE, J_FAILED, J_NAMES, J_PAUSED,
+                    J_PLANNING, J_QUEUED, J_RUNNING, J_TERMINAL, JobQueue)
 
 
 COMPRESSIONS = ("none", "gzip", "zstd")
@@ -57,7 +58,7 @@ class Source:
 
     @property
     def name(self):
-        return posixpath.basename(self.path.rstrip("/")) or "/"
+        return posixpath.basename(self.path.replace("\\", "/").rstrip("/")) or "/"
 
 
 @dataclass
@@ -152,7 +153,11 @@ class FileTask:
     @staticmethod
     def _join(base, r, rel):
         r = rel if r is None else r
-        return r if base is None else posixpath.join(base, r)
+        if base is None:
+            return r
+        if "\\" in base or (len(base) >= 2 and base[1] == ":"):
+            return os.path.normpath(os.path.join(base, r.replace("/", os.sep)))
+        return posixpath.join(base, r)
 
     @property
     def src_path(self):
@@ -258,13 +263,15 @@ class Job:
         self.src_paths = [s.path for s in self.sources]
         self.dst_dir = dst_dir
         self.opts = opts or Options()
-        names = ", ".join(posixpath.basename(p.rstrip("/")) for p in self.src_paths[:3])
+        names = ", ".join(posixpath.basename(p.replace("\\", "/").rstrip("/")) for p in self.src_paths[:3])
         if len(self.src_paths) > 3:
             names += f" +{len(self.src_paths) - 3}"
         self.title = title or f"{names}  →  {dst_ep.label(dst_dir)}"
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
-        self.state = J_PLANNING
+        self.state = J_QUEUED
+        self._started = False
+        self._planned = False
         self.files = []
         self.active = []
         self.next_idx = 0
@@ -315,9 +322,15 @@ class Job:
 
     # -- lifecycle -----------------------------------------------------------
     def start(self):
+        with self.lock:
+            if self._started or self.cancelled:
+                return
+            self._started = True
+            self.t_start = time.time()
+            self.state = J_PLANNING
         t = threading.Thread(target=self._run, name=f"job{self.id}", daemon=True)
-        t.start()
         self._threads.append(t)
+        t.start()
 
     def wait(self, timeout=None):
         end = None if timeout is None else time.time() + timeout
@@ -327,6 +340,9 @@ class Job:
     def cancel(self):
         with self.lock:
             self.cancelled = True
+            self.paused = False
+            if not self._started:
+                self.state = J_CANCELLED
             self.cv.notify_all()
         for w in self.workers:
             w.abort()
@@ -358,13 +374,29 @@ class Job:
 
     def set_paused(self, paused):
         with self.lock:
+            if self.state in J_TERMINAL:
+                return
             self.paused = paused
-            if self.state in (J_RUNNING, J_PAUSED):
-                self.state = J_PAUSED if paused else J_RUNNING
+            if paused:
+                self.state = J_PAUSED
+            elif not self._started:
+                self.state = J_QUEUED
+            else:
+                self.state = J_RUNNING if self._planned else J_PLANNING
+            self.cv.notify_all()
+
+    def set_waiting_for_slot(self):
+        """Mark an unpaused job as queued until a concurrency slot opens."""
+        with self.lock:
+            if self.state in J_TERMINAL:
+                return
+            self.paused = bool(self._started)
+            self.state = J_QUEUED
             self.cv.notify_all()
 
     def _run(self):
-        self.t_start = time.time()
+        if self.t_start is None:
+            self.t_start = time.time()
         try:
             self._plan()
         except Exception as ex:  # planning failed outright
@@ -383,10 +415,14 @@ class Job:
                 self.on_finished(self)
             return
         with self.lock:
+            self._planned = True
             if self.cancelled:
                 self.state = J_CANCELLED
+            elif self.paused:
+                if self.state == J_PLANNING:
+                    self.state = J_PAUSED
             else:
-                self.state = J_PAUSED if self.paused else J_RUNNING
+                self.state = J_RUNNING
         n = max(1, self.opts.workers)
         self.winfo = [WorkerInfo(i) for i in range(n)]
         self._whist = [collections.deque(maxlen=WORKER_HIST) for _ in range(n)]
@@ -421,8 +457,14 @@ class Job:
             self._choose_mode()
             dirs = []
             for src in self.sources:
-                sp = src.path.rstrip("/") or "/"
-                base = posixpath.dirname(sp)
+                sp = src.path
+                if len(sp) > 1:
+                    stripped = sp.rstrip("/\\")
+                    if stripped:
+                        sp = stripped
+                if self.src_ep.is_local and os.name == "nt" and len(sp) == 2 and sp[1] == ":":
+                    sp = sp + "\\"
+                base = self.src_ep.dirname(sp)
                 req = {"op": "walk", "path": sp}
                 if src.follow_symlinks:
                     req["follow_symlinks"] = True
@@ -444,7 +486,9 @@ class Job:
                     rel = e["rel"]
                     out_rel = to + rel[len(top):] if rel.startswith(top) else rel
                     if e["type"] == "d":
-                        dirs.append(posixpath.join(self.dst_dir, out_rel))
+                        d_rel = (out_rel if self.dst_ep.pathmod is posixpath
+                                 else out_rel.replace("/", self.dst_ep.pathmod.sep))
+                        dirs.append(self.dst_ep.join(self.dst_dir, d_rel))
                     elif e["type"] == "f":
                         ft = FileTask(out_rel, (base, rel), (self.dst_dir, out_rel),
                                       e["size"], e["mtime_ns"], e["mode"],
@@ -853,7 +897,7 @@ class Job:
             if old and now - old[0] > 0.5:
                 rate = (done - old[1]) / (now - old[0])
                 wire_rate = (self.wire_bytes - old[2]) / (now - old[0])
-            if self.state in (J_DONE, J_FAILED, J_CANCELLED) and self.t_start:
+            if self.state in J_TERMINAL and self.t_start:
                 dur = max(0.001, (self.t_end or now) - self.t_start)
                 rate, wire_rate = self.bytes_done / dur, self.wire_bytes / dur
             files, nf = self.files, len(self.files)
@@ -881,7 +925,7 @@ class Job:
             needed += sum(f.size for f in self._live if f.state == F_QUEUED)  # prepare retried
             left = max(0, needed - done)
             eta = 0 if left == 0 else (left / rate if rate > 1 else -1)
-            if self.state in (J_DONE, J_FAILED, J_CANCELLED):
+            if self.state in J_TERMINAL:
                 eta = 0
             end = self.t_end or now
             return Snapshot(
@@ -893,7 +937,8 @@ class Job:
                 wire_bytes=self.wire_bytes, rate=rate, wire_rate=wire_rate,
                 elapsed=end - (self.t_start or now), eta=eta,
                 eta_lower_bound=hashing and self.state == J_RUNNING,
-                compression=self.compression if self.state != J_PLANNING else "…",
+                compression=self.compression if (
+                    self._planned or self.state not in (J_PLANNING, J_QUEUED)) else "…",
                 compressed_logical=self.net_logical, compressed_wire=self.wire_bytes,
                 errors=list(self.errors[-50:]), notes=list(self.log[-20:]),
                 workers=self._worker_stats(now),

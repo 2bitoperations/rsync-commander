@@ -64,7 +64,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import engine
-from .endpoint import LocalEndpoint, RemoteEndpoint
+from .endpoint import LocalEndpoint, RemoteEndpoint, is_local_spec
 from .filters import Filter
 from .fmt import fmt_bytes, fmt_dur
 from .sshauth import AuthError, ensure_auth
@@ -82,7 +82,7 @@ class Profile:
     def __init__(self, path, overrides=None):
         self.path = Path(path)
         try:
-            self.data = tomllib.loads(self.path.read_text())
+            self.data = tomllib.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError) as ex:
             raise ProfileError(f"{path}: {ex}") from None
         now = datetime.now()
@@ -129,7 +129,7 @@ class Profile:
 
     def dest(self):
         d = self.t(self.data["dest"])
-        if ":" in d and not d.startswith(("/", ".")):
+        if not is_local_spec(d):
             host, path = d.split(":", 1)
             return RemoteEndpoint(host, python=self.data.get("python", "auto")), path
         return LocalEndpoint(), os.path.abspath(d)
@@ -171,7 +171,8 @@ class Profile:
                 if to is not None:
                     to = self.t(to)
                     if s.get("all"):
-                        to = f"{to.rstrip('/')}/{os.path.basename(h.rstrip('/'))}"
+                        base = os.path.basename(h.rstrip("/\\")) or h
+                        to = f"{to.rstrip('/')}/{base}"
                 out.append(engine.Source(os.path.abspath(h), to=to, filter=flt or None,
                                          follow_symlinks=bool(s.get("follow_symlinks"))))
         return out, warns, errs
@@ -214,7 +215,7 @@ class Profile:
                 h = found[1][0]
                 flt = Filter.build(add.get("filter", ()), add.get("include", ()),
                                    add.get("exclude", ()))
-                items.append((h, add.get("as") or os.path.basename(h.rstrip("/")), flt))
+                items.append((h, add.get("as") or os.path.basename(h.rstrip("/\\")), flt))
             if dry_run:
                 for h, arc, _f in items:
                     _log(f"archive {name}: would add {h} as {arc}")
@@ -299,7 +300,8 @@ def run(profile_path, dry_run=False, detect=False, verbose=False, interval=30, o
         for w in warns:
             _log("WARNING " + w)
         for src in sources:
-            _log(f"source {src.path}  ->  {src.to or os.path.basename(src.path)}"
+            name = os.path.basename(src.path.rstrip("/\\")) or src.path
+            _log(f"source {src.path}  ->  {src.to or name}"
                  + (f"  [{len(src.filter.rules)} filter rules]" if src.filter else "")
                  + ("  (following symlinks)" if src.follow_symlinks else ""))
         if errs:

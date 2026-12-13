@@ -9,6 +9,7 @@ throughput limits on high-latency links.
 
 import hashlib
 import json
+import ntpath
 import os
 import posixpath
 import shlex
@@ -41,6 +42,15 @@ BOOTSTRAP = (
 )
 # python="auto": first interpreter found on the remote PATH, newest first.
 AUTO_PYTHONS = ("python3", "python", "python2")
+
+
+def is_local_spec(s):
+    """Return True if a 'host:path' or local path string refers to a local path."""
+    if s.startswith(("/", ".", "~", "\\")):
+        return True
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha() and (len(s) == 2 or s[2] in ("\\", "/")):
+        return True
+    return ":" not in s
 
 
 def remote_agent_command(python):
@@ -245,6 +255,19 @@ class LocalSession(Session):
         return resp, data
 
 
+def _strip_win_leading_slash(p):
+    if len(p) >= 3 and p[0] in ("/", "\\") and p[1].isalpha() and p[2] == ":":
+        return p[1:]
+    return p
+
+
+def _strip_input_quotes(p):
+    p = (p or "").strip()
+    if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'"):
+        p = p[1:-1].strip()
+    return p
+
+
 class SshSession(Session):
     wire_compress = True
 
@@ -256,8 +279,9 @@ class SshSession(Session):
     def __init__(self, ep):
         self.ep = ep
         self._lock = threading.Lock()
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
         self.proc = subprocess.Popen(ep.agent_argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, bufsize=0)
+                                     stderr=subprocess.PIPE, bufsize=0, **kw)
         timed_out = threading.Event()
 
         def expire():
@@ -293,6 +317,8 @@ class SshSession(Session):
         self.python = hello.get("python")
         # v1 agents predate codec negotiation but always had zlib
         self.codecs = hello.get("codecs") or {"zlib": "zlib"}
+        if hello.get("sep") == "\\":
+            self.ep.pathmod = ntpath
 
     def _stderr_tail(self):
         try:
@@ -357,6 +383,10 @@ class Endpoint:
     name = "?"
     pathmod = posixpath
 
+    @property
+    def is_windows(self):
+        return self.pathmod is ntpath
+
     def session(self) -> Session:
         raise NotImplementedError
 
@@ -365,7 +395,90 @@ class Endpoint:
         raise NotImplementedError
 
     def join(self, *parts):
+        if self.is_windows and len(parts) >= 2 and parts[0] in ("/", "\\"):
+            head = _strip_win_leading_slash(parts[1])
+            if len(head) >= 2 and head[0].isalpha() and head[1] == ":":
+                rest = (head,) + parts[2:]
+                if len(head) == 2 and len(parts) == 2:
+                    return head + "\\"
+                return self.normpath(ntpath.join(*rest))
         return self.pathmod.join(*parts)
+
+    def normpath(self, p):
+        if self.is_windows:
+            if not p:
+                return self.home() if getattr(self, "is_local", False) else "/"
+            p = _strip_win_leading_slash(p)
+            if p in ("/", "\\"):
+                return "/"
+            if getattr(self, "is_local", False) and (
+                p == "~" or (len(p) >= 2 and p[0] == "~" and p[1] in ("/", "\\"))
+            ):
+                p = os.path.expanduser(p)
+            if len(p) == 2 and p[0].isalpha() and p[1] == ":":
+                return p + "\\"
+            return ntpath.normpath(p)
+        return self.pathmod.normpath(p or "/")
+
+    def dirname(self, p):
+        s = p.rstrip("/\\")
+        if not s:
+            return "/"
+        if self.is_windows and len(s) == 2 and s[1] == ":":
+            return s + "\\"
+        return self.pathmod.dirname(s)
+
+    def parent(self, p):
+        """Parent directory for UI navigation (on Windows, drive root -> '/' drives list)."""
+        if self.is_windows:
+            n = self.normpath(p)
+            if n == "/":
+                return "/"
+            s = n.rstrip("/\\")
+            if len(s) == 2 and s[1] == ":":
+                return "/"
+            return self.dirname(n)
+        return self.dirname(p)
+
+    def basename(self, p):
+        s = p.rstrip("/\\")
+        if not s:
+            return "/"
+        if self.is_windows and len(s) == 2 and s[1] == ":":
+            return s + "\\"
+        return self.pathmod.basename(s)
+
+    def isabs(self, p):
+        if not p:
+            return False
+        if self.is_windows:
+            if p in ("/", "\\"):
+                return True
+            if getattr(self, "is_local", False) and (
+                p == "~" or (len(p) >= 2 and p[0] == "~" and p[1] in ("/", "\\"))
+            ):
+                return True
+            s = _strip_win_leading_slash(p)
+            if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+                return True
+            return ntpath.isabs(p)
+        return self.pathmod.isabs(p)
+
+    def is_root(self, p):
+        n = self.normpath(p)
+        if self.is_windows:
+            return n == "/"
+        return self.pathmod.dirname(n) == n
+
+    def resolve_input(self, raw, cwd=""):
+        """Clean user-entered or saved path input (whitespace, quotes, relative, /C:)."""
+        p = _strip_input_quotes(raw)
+        if not p:
+            return self.normpath("")
+        if self.isabs(p):
+            return self.normpath(p)
+        base = cwd or (self.home() if getattr(self, "is_local", False) else "/")
+        return self.normpath(self.join(base, p))
 
     def close(self):
         pass
@@ -376,7 +489,7 @@ class Endpoint:
 
 class LocalEndpoint(Endpoint):
     name = "local"
-    pathmod = os.path
+    pathmod = ntpath if sys.platform == "win32" else posixpath
     is_local = True
 
     def __init__(self):
@@ -545,7 +658,3 @@ def ssh_config_hosts():
 
     parse("~/.ssh/config")
     return hosts
-
-
-if sys.platform == "win32":  # pragma: no cover
-    raise SystemExit("rcommander targets macOS and Linux")

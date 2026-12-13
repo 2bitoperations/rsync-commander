@@ -1,6 +1,7 @@
 """Small files go in batches: few round trips, same correctness guarantees."""
 import collections
 import os
+import sys
 
 import pytest
 
@@ -108,6 +109,7 @@ def test_changed_and_touched_files(tmp_path):
     assert s.files_skipped == s.files_total and s.bytes_done == 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod(0) does not deny owner reads on Windows")
 def test_unreadable_small_file_fails_alone(tmp_path):
     src = tmp_path / "src"
     make_tree(src, n=20)

@@ -3,11 +3,10 @@
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF, QRectF, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
-from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QProgressBar, QPushButton,
-                               QSplitter, QStyle, QStyledItemDelegate,
-                               QTableView, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView)
+                               QSpinBox, QSplitter, QStyle, QStyledItemDelegate,
+                               QTableView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import engine
 from ..fmt import fmt_bytes, fmt_dur
@@ -16,46 +15,81 @@ from .theme import block_color, muted_color, set_text_kind, status_color
 
 
 class JobManager(QObject):
-    """Runs queued jobs one at a time (they would only fight over the link)."""
+    """Runs queued jobs, at most `max_concurrent` of them at a time."""
     job_added = Signal(object)
     job_finished = Signal(object)
+    queue_changed = Signal()
 
-    def __init__(self):
+    def __init__(self, max_concurrent=1):
         super().__init__()
-        self.jobs = []
-        self.running = None
-        self.job_finished.connect(self._on_finished, Qt.QueuedConnection)
+        self._queue = engine.JobQueue(
+            max_concurrent=max_concurrent,
+            on_finished=self.job_finished.emit,
+            on_change=self.queue_changed.emit,
+        )
+
+    @property
+    def jobs(self):
+        return self._queue.jobs
+
+    @property
+    def active_jobs(self):
+        return self._queue.active_jobs
+
+    @property
+    def running(self):
+        return self._queue.running
+
+    @property
+    def max_concurrent(self):
+        return self._queue.max_concurrent
+
+    @max_concurrent.setter
+    def max_concurrent(self, n):
+        self.set_max_concurrent(n)
+
+    def set_max_concurrent(self, n):
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return
+        self._queue.set_max_concurrent(n)
 
     def add(self, job):
-        job.on_finished = lambda j: self.job_finished.emit(j)
-        self.jobs.append(job)
+        self._queue.add(job)
         self.job_added.emit(job)
-        self._kick()
 
-    def _kick(self):
-        if self.running is not None:
-            return
-        for j in self.jobs:
-            if j.t_start is None and not j.cancelled:
-                self.running = j
-                j.start()
-                return
+    def pause(self, job):
+        if job is None:
+            return False
+        return self._queue.pause(job)
 
-    def _on_finished(self, job):
-        if job is self.running:
-            self.running = None
-        self._kick()
+    def resume(self, job):
+        if job is None:
+            return False
+        return self._queue.resume(job)
+
+    def toggle_pause(self, job):
+        if job is None:
+            return False
+        return self._queue.toggle_pause(job)
+
+    def is_paused(self, job):
+        if job is None:
+            return False
+        return self._queue.is_paused(job)
 
     def cancel(self, job):
-        if job.t_start is None:
-            job.cancelled = True
-            job.state = engine.J_CANCELLED
-        else:
-            job.cancel()
+        if job is not None:
+            self._queue.cancel(job)
+
+    def move(self, job, delta):
+        if job is None:
+            return None
+        return self._queue.move(job, delta)
 
     def clear_finished(self):
-        self.jobs = [j for j in self.jobs if j.state not in
-                     (engine.J_DONE, engine.J_FAILED, engine.J_CANCELLED)]
+        return self._queue.clear_finished()
 
 
 # Progress-bar segments are block states; the delegate looks up their colours
@@ -293,11 +327,27 @@ class TransfersPane(QWidget):
         for b in (self.btn_pause, self.btn_cancel, btn_clear):
             bl.addWidget(b)
         bl.addStretch(1)
+        self.spin_concurrent = QSpinBox(minimum=1, maximum=16, value=self.mgr.max_concurrent)
+        self.spin_concurrent.setToolTip("Maximum simultaneous transfer jobs")
+        self.spin_concurrent.valueChanged.connect(self.mgr.set_max_concurrent)
+        self.btn_up = QPushButton("↑")
+        self.btn_up.setToolTip("Move selected job up in queue")
+        self.btn_up.clicked.connect(lambda: self._move(-1))
+        self.btn_down = QPushButton("↓")
+        self.btn_down.setToolTip("Move selected job down in queue")
+        self.btn_down.clicked.connect(lambda: self._move(1))
+        ql = QHBoxLayout()
+        ql.addWidget(QLabel("Concurrent:"))
+        ql.addWidget(self.spin_concurrent)
+        ql.addStretch(1)
+        ql.addWidget(self.btn_up)
+        ql.addWidget(self.btn_down)
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.addWidget(self.queue, 1)
         ll.addLayout(bl)
+        ll.addLayout(ql)
 
         # right: details
         self.title = QLabel("No transfer selected")
@@ -399,23 +449,25 @@ class TransfersPane(QWidget):
 
         self.mgr.job_added.connect(self._add_job)
         self.mgr.job_finished.connect(lambda j: (self._tick(), self.job_completed.emit(j)))
+        self.mgr.queue_changed.connect(self._tick, Qt.QueuedConnection)
         self.timer = QTimer(self, interval=300, timeout=self._tick)
         self.timer.start()
 
     # -- queue ---------------------------------------------------------------
     def _add_job(self, job):
-        it = QTreeWidgetItem([job.title, "queued", "", "", ""])
+        it = QTreeWidgetItem([job.title, engine.J_NAMES[job.state], "", "", ""])
         it.setData(0, Qt.UserRole, job.id)
         it.setToolTip(0, job.title)
         self.queue.addTopLevelItem(it)
         self.items[job.id] = (it, job)
-        if self.cur_job is None or self.cur_job.state in (engine.J_DONE, engine.J_CANCELLED):
+        if self.cur_job is None or self.cur_job.state in engine.J_TERMINAL:
             self.queue.setCurrentItem(it)
 
     def _select_job(self, cur, _prev):
         if cur is None:
             self.cur_job = None
             self.files_model.set_job(None)
+            self._tick()
             return
         self.cur_job = self.items[cur.data(0, Qt.UserRole)][1]
         self.cur_file = None
@@ -424,9 +476,22 @@ class TransfersPane(QWidget):
         self._tick()
 
     def _toggle_pause(self):
-        j = self.cur_job
-        if j and j.state in (engine.J_RUNNING, engine.J_PAUSED, engine.J_PLANNING):
-            j.set_paused(not j.paused)
+        if self.cur_job:
+            self.mgr.toggle_pause(self.cur_job)
+            self._tick()
+
+    def _move(self, delta):
+        res = self.mgr.move(self.cur_job, delta)
+        if res:
+            old, new = res
+            self.queue.blockSignals(True)
+            try:
+                it = self.queue.takeTopLevelItem(old)
+                if it is not None:
+                    self.queue.insertTopLevelItem(new, it)
+                    self.queue.setCurrentItem(it)
+            finally:
+                self.queue.blockSignals(False)
             self._tick()
 
     def _cancel(self):
@@ -436,6 +501,7 @@ class TransfersPane(QWidget):
     def _clear(self):
         self.mgr.clear_finished()
         keep = {j.id for j in self.mgr.jobs}
+        self._final.intersection_update(keep)
         for jid in list(self.items):
             if jid not in keep:
                 it, _ = self.items.pop(jid)
@@ -448,18 +514,31 @@ class TransfersPane(QWidget):
 
     # -- live refresh --------------------------------------------------------
     def _tick(self):
+        mc = self.mgr.max_concurrent
+        if self.spin_concurrent.value() != mc:
+            self.spin_concurrent.blockSignals(True)
+            self.spin_concurrent.setValue(mc)
+            self.spin_concurrent.blockSignals(False)
         for jid, (it, j) in self.items.items():
-            if j.t_start is None:
-                st = "cancelled" if j.cancelled else "queued"
-                it.setText(1, st)
-                continue
             if j is self.cur_job or j.id in self._final:
                 continue
             s = j.snapshot()
             self._fill_item(it, s)
-            if s.state in (engine.J_DONE, engine.J_FAILED, engine.J_CANCELLED):
+            if s.state in engine.J_TERMINAL:
                 self._final.add(j.id)     # its row won't change again
         j = self.cur_job
+        jobs = self.mgr.jobs
+        if j in jobs:
+            idx = jobs.index(j)
+            self.btn_up.setEnabled(idx > 0)
+            self.btn_down.setEnabled(idx < len(jobs) - 1)
+        else:
+            self.btn_up.setEnabled(False)
+            self.btn_down.setEnabled(False)
+        live = j is not None and j.state not in engine.J_TERMINAL
+        self.btn_pause.setText("Resume" if (j and self.mgr.is_paused(j)) else "Pause")
+        self.btn_pause.setEnabled(live)
+        self.btn_cancel.setEnabled(live)
         if j is None:
             return
         s = j.snapshot()
@@ -469,7 +548,6 @@ class TransfersPane(QWidget):
         frac = (s.bytes_same + s.bytes_done) / s.bytes_total if s.bytes_total else (
             1.0 if s.state == engine.J_DONE else 0.0)
         self.bar.setValue(int(frac * 1000))
-        self.btn_pause.setText("Resume" if j.paused else "Pause")
         st = self.stats
         st["files"].setText(f"{s.files_done} copied, {s.files_skipped} up to date, "
                             f"{s.files_failed} failed / {s.files_total}")
@@ -481,7 +559,7 @@ class TransfersPane(QWidget):
         st["speed"].setText(f"{fmt_bytes(s.rate)}/s")
         st["wire"].setText(f"{fmt_bytes(s.wire_bytes)}  ({fmt_bytes(s.wire_rate)}/s)")
         st["elapsed"].setText(fmt_dur(s.elapsed))
-        if s.state in (engine.J_DONE, engine.J_FAILED, engine.J_CANCELLED):
+        if s.state in engine.J_TERMINAL:
             st["eta"].setText(engine.J_NAMES[s.state])
         else:
             st["eta"].setText(("≥ " if s.eta_lower_bound else "") + fmt_dur(s.eta))
@@ -511,7 +589,7 @@ class TransfersPane(QWidget):
     def _fill_item(self, it, s):
         it.setText(1, engine.J_NAMES[s.state])
         frac = (s.bytes_same + s.bytes_done) / s.bytes_total if s.bytes_total else 0
-        it.setText(2, f"{frac * 100:.1f}%  {fmt_bytes(s.bytes_done)}")
+        it.setText(2, f"{frac * 100:.1f}%  {fmt_bytes(s.bytes_done)}" if s.bytes_total else "")
         running = s.state == engine.J_RUNNING
         it.setText(3, f"{fmt_bytes(s.rate)}/s" if running else "")
         it.setText(4, (("≥" if s.eta_lower_bound else "") + fmt_dur(s.eta)) if running else "")

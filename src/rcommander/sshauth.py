@@ -33,11 +33,12 @@ def _base(ep):
 
 
 def key_auth_works(ep):
+    kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
     try:
         r = subprocess.run(_base(ep) + ["-o", "BatchMode=yes", "-o", "ControlMaster=no",
                                         "-o", "ControlPath=none", ep.host, "true"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, text=True, timeout=60)
+                           stderr=subprocess.PIPE, text=True, timeout=60, **kw)
     except subprocess.TimeoutExpired:   # e.g. stuck resolving a .local name
         raise AuthError(f"ssh {ep.host}: no answer within 60s (host unreachable?)") from None
     return r.returncode == 0, r.stderr.strip()
@@ -47,7 +48,7 @@ class SshMaster:
     def __init__(self, ep):
         self.ep = ep
         # Unix socket paths are limited (~104 bytes on macOS): keep it short.
-        self.dir = tempfile.mkdtemp(prefix="rc-", dir="/tmp")
+        self.dir = tempfile.mkdtemp(prefix="rc-", dir=None if sys.platform == "win32" else "/tmp")
         self.path = os.path.join(self.dir, "m")
 
     def _ctl(self, *args):
@@ -58,6 +59,12 @@ class SshMaster:
     def start(self, prompter=None):
         """Without a prompter, ssh asks on the terminal. With one (GUI/TUI), every
         ssh prompt goes to prompter(prompt, kind) through an askpass relay."""
+        if sys.platform == "win32":
+            self.close()
+            raise AuthError(
+                f"ssh {self.ep.host}: Windows OpenSSH does not support ControlMaster "
+                f"multiplexing. Configure key auth (ssh-keygen + ssh-copy-id / ssh-add) "
+                f"for {self.ep.host}.")
         argv = _base(self.ep) + [
             "-M", "-N", "-f", "-o", "ControlMaster=yes", "-o", f"ControlPath={self.path}",
             "-o", "ControlPersist=no", "-o", "ServerAliveInterval=10",

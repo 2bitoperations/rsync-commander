@@ -2,7 +2,6 @@
 
 import dataclasses
 import os
-import posixpath
 import sys
 import threading
 
@@ -158,8 +157,11 @@ class MainWindow(QMainWindow):
         top = QSplitter(Qt.Horizontal)
         top.addWidget(self.left)
         top.addWidget(self.right)
-        self.mgr = JobManager()
+        max_conc = max(1, int(self.settings.value("queue/max_concurrent", 1)))
+        self.mgr = JobManager(max_concurrent=max_conc)
         self.transfers = TransfersPane(self.mgr)
+        self.transfers.spin_concurrent.valueChanged.connect(
+            lambda v: self.settings.setValue("queue/max_concurrent", v))
         self.transfers.job_completed.connect(self._job_done)
         main = QSplitter(Qt.Vertical)
         main.addWidget(top)
@@ -247,7 +249,8 @@ class MainWindow(QMainWindow):
             self.copy(src.ep_key, paths, dst, dst.cwd)
 
     def copy(self, src_key, paths, dst_panel, dst_dir):
-        dlg = CopyDialog(self, len(paths), src_key + ":" + posixpath.dirname(paths[0]),
+        src_ep, dst_ep = self.endpoint(src_key), self.endpoint(dst_panel.ep_key)
+        dlg = CopyDialog(self, len(paths), src_key + ":" + src_ep.dirname(paths[0]),
                          dst_panel.ep_key, dst_dir, self.opts)
         if dlg.exec() != QDialog.Accepted:
             dlg.deleteLater()
@@ -258,9 +261,12 @@ class MainWindow(QMainWindow):
                      ("checksum", opts.checksum), ("compression", opts.compression),
                      ("level", opts.level), ("inplace", opts.inplace)):
             self.settings.setValue(f"opts/{k}", v)
-        target = dlg.target.text().strip() or dst_dir
+        target_raw = dlg.target.text()
+        target = dst_ep.resolve_input(target_raw, dst_dir) if target_raw.strip() else dst_dir
         dlg.deleteLater()      # don't keep one dialog per copy alive until quit
-        src_ep, dst_ep = self.endpoint(src_key), self.endpoint(dst_panel.ep_key)
+        if dst_ep.is_windows and dst_ep.normpath(target) == "/":
+            QMessageBox.warning(self, "Copy", "Select a drive or folder first.")
+            return
 
         def start(o):
             job = engine.Job(src_ep, paths, dst_ep, target, o)
@@ -340,9 +346,12 @@ class MainWindow(QMainWindow):
 
     def _job_done(self, job):
         for p in (self.left, self.right):
-            if p.ep_key == getattr(job, "dst_key", None) and (
-                    p.cwd == job.dst_dir or p.cwd.startswith(job.dst_dir.rstrip("/") + "/")):
-                p.refresh()
+            if p.ep_key == getattr(job, "dst_key", None):
+                ep = p.endpoint
+                cwd = ep.normpath(p.cwd)
+                dst = ep.normpath(job.dst_dir)
+                if cwd == dst or cwd.startswith(dst.rstrip("/\\") + ep.pathmod.sep):
+                    p.refresh()
 
     def _run_op(self, panel, label, fn):
         ep = panel.endpoint
@@ -356,6 +365,9 @@ class MainWindow(QMainWindow):
 
     def mkdir(self):
         p = self.active
+        if p.endpoint.is_windows and p.endpoint.normpath(p.cwd) == "/":
+            p._set_status("Select a drive or folder first.", error=True)
+            return
         name, ok = QInputDialog.getText(self, "Make directory", f"New directory in {p.cwd}:")
         if ok and name.strip():
             path = p.join(name.strip())
@@ -368,10 +380,12 @@ class MainWindow(QMainWindow):
         if len(paths) != 1:
             return
         old = paths[0]
-        name, ok = QInputDialog.getText(self, "Rename", f"Rename {posixpath.basename(old)} to:",
-                                        text=posixpath.basename(old))
-        if ok and name.strip() and name.strip() != posixpath.basename(old):
-            new = posixpath.join(posixpath.dirname(old), name.strip())
+        ep = p.endpoint
+        old_name = ep.basename(old)
+        name, ok = QInputDialog.getText(self, "Rename", f"Rename {old_name} to:",
+                                        text=old_name)
+        if ok and name.strip() and name.strip() != old_name:
+            new = ep.join(ep.dirname(old), name.strip())
             self._run_op(p, f"rename {old}", lambda s: s.rename(old, new))
 
     def delete(self):
@@ -379,7 +393,8 @@ class MainWindow(QMainWindow):
         paths = p.selected_paths()
         if not paths:
             return
-        names = "\n".join(posixpath.basename(x) for x in paths[:12])
+        ep = p.endpoint
+        names = "\n".join(ep.basename(x) for x in paths[:12])
         if len(paths) > 12:
             names += f"\n… and {len(paths) - 12} more"
         r = QMessageBox.question(
@@ -397,17 +412,19 @@ class MainWindow(QMainWindow):
         self.transfers.timer.stop()
         for j in self.mgr.jobs:
             j.on_finished = None
-            if j.t_start is not None and j.state in (engine.J_RUNNING, engine.J_PAUSED,
-                                                     engine.J_PLANNING):
+            if j.t_start is not None and j.state not in engine.J_TERMINAL:
                 j.cancel()
 
     def closeEvent(self, ev):
-        running = [j for j in self.mgr.jobs if j.state in (engine.J_RUNNING, engine.J_PAUSED,
-                                                             engine.J_PLANNING)
-                   and j.t_start is not None and not j.cancelled]
+        running = [j for j in self.mgr.jobs if j.t_start is not None and not j.cancelled
+                   and j.state not in engine.J_TERMINAL]
         if running and confirm_quit():
-            r = QMessageBox.question(self, "Quit", "A transfer is running. Cancel it and quit?\n"
-                                     "(It can be resumed later: partial files are kept.)")
+            prompt = ("Transfers are running. Cancel them and quit?\n"
+                      "(They can be resumed later: partial files are kept.)"
+                      if len(running) > 1 else
+                      "A transfer is running. Cancel it and quit?\n"
+                      "(It can be resumed later: partial files are kept.)")
+            r = QMessageBox.question(self, "Quit", prompt)
             if r != QMessageBox.Yes:
                 ev.ignore()
                 return

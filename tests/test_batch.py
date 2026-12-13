@@ -1,4 +1,5 @@
 import os
+import sys
 import tarfile
 from pathlib import Path
 
@@ -55,14 +56,23 @@ def _w(p, data=b"x"):
     p.write_bytes(data)
 
 
+def _symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as ex:
+        if sys.platform == "win32" and getattr(ex, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
+
+
 def test_source_to_and_follow_symlinks(tmp_path):
     real = tmp_path / "real"
     _w(real / "a.fit", b"A" * 1000)
     _w(real / "sub" / "b.fit", b"B" * 10)
     src = tmp_path / "src"
     src.mkdir()
-    (src / "linked").symlink_to(real)
-    (src / "loop").symlink_to(src)              # must not recurse forever
+    _symlink_or_skip(src / "linked", real)
+    _symlink_or_skip(src / "loop", src)        # must not recurse forever
     _w(src / "plain.txt", b"p")
     dst = tmp_path / "dst"
     j = engine.Job(LocalEndpoint(), [engine.Source(str(src), to="x/y", follow_symlinks=True)],
@@ -103,14 +113,15 @@ def fake_home(tmp_path, monkeypatch):
     _w(tsx / "Settings" / "prefs.ini", b"ini")
     _w(tsx / "Settings" / "stray.fits", b"no")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     return home, tsx
 
 
 def _local_profile(tmp_path, dest):
     text = (ROOT / "examples" / "observatory.toml").read_text()
     text = text.replace('dest = "nas:/volume1/backups/observatory/{hostname}"',
-                        f'dest = "{dest}/{{hostname}}"')
-    text = text.replace("/etc/udev/rules.d", str(tmp_path / "no-udev"))
+                        f'dest = "{dest.as_posix()}/{{hostname}}"')
+    text = text.replace("/etc/udev/rules.d", (tmp_path / "no-udev").as_posix())
     p = tmp_path / "obs.toml"
     p.write_text(text)
     return p
@@ -127,7 +138,7 @@ def test_observatory_profile(tmp_path, fake_home, capsys):
     hosts = list(dest.iterdir())
     assert len(hosts) == 1
     out = hosts[0]
-    got = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+    got = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
     snaps = [g for g in got if g.startswith("snapshots/")]
     assert len(snaps) == 1 and snaps[0].endswith(".tar.xz")
     assert [g for g in got if not g.startswith("snapshots/")] == [
@@ -169,8 +180,8 @@ def test_follow_symlinks_remote_agent(tmp_path, kind):
     _w(real / "a.fit", b"A" * 100)
     src = tmp_path / "src"
     src.mkdir()
-    (src / "linked").symlink_to(real)
-    (src / "loop").symlink_to(src)
+    _symlink_or_skip(src / "linked", real)
+    _symlink_or_skip(src / "loop", src)
     rem = FakeRemote(REMOTES[kind])
     dst = tmp_path / "dst"
     j = engine.Job(rem, [engine.Source(str(src), to="out", follow_symlinks=True,

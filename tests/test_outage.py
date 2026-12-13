@@ -13,7 +13,8 @@ from rcommander.endpoint import (AGENT_SRC, BOOTSTRAP, ConnectFailed, Connection
 
 from test_engine import FakeRemote, mkfile, sha
 
-DOWN = ["sh", "-c", "echo 'ssh: Could not resolve hostname box.local' >&2; exit 255"]
+DOWN = [sys.executable, "-c",
+        "import sys; sys.stderr.write('ssh: Could not resolve hostname box.local\\n'); sys.exit(255)"]
 
 
 class FlakyHost(FakeRemote):
@@ -128,7 +129,7 @@ def test_hung_handshake_times_out(monkeypatch):
     monkeypatch.setattr(SshSession, "HANDSHAKE_TIMEOUT", 0.5)
     t0 = time.time()
     with pytest.raises(ConnectFailed, match="no answer"):
-        SshSession(_Argv(["sleep", "30"]))
+        SshSession(_Argv([sys.executable, "-c", "import time; time.sleep(30)"]))
     assert time.time() - t0 < 5
 
 
@@ -137,5 +138,6 @@ def test_connect_errors_classified():
         SshSession(_Argv(DOWN))
     # the remote side failing (no python) is not an outage
     with pytest.raises(ConnectionLost) as ei:
-        SshSession(_Argv(["sh", "-c", "echo 'rcommander: no python' >&2; exit 127"]))
+        SshSession(_Argv([sys.executable, "-c",
+                          "import sys; sys.stderr.write('rcommander: no python\\n'); sys.exit(127)"]))
     assert not isinstance(ei.value, ConnectFailed)

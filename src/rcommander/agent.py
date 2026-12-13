@@ -49,6 +49,8 @@ PY2 = sys.version_info[0] == 2
 DEFAULT_EXCLUDES = ("@eaDir", "#recycle", ".DS_Store", "#snapshot")
 PARTIAL_SUFFIX = ".rcpart"
 HELPER_LIB = os.path.join(os.path.expanduser("~"), ".rcommander", "lib")
+O_BIN = getattr(os, "O_BINARY", 0)
+_replace = getattr(os, "replace", os.rename)
 
 
 # -- py2/py3 compatibility helpers --------------------------------------------
@@ -258,7 +260,7 @@ def _clone(src, dst):
         null.close()
     if not done:
         shutil.copyfile(src, tmp)
-    os.rename(tmp, dst)
+    _replace(tmp, dst)
 
 
 def _open_peer(argv):
@@ -312,8 +314,33 @@ class Handler(object):
                 "home": os.path.expanduser("~"), "sep": os.sep,
                 "codecs": codec_info()}, b""
 
+    def _norm_win(self, path):
+        if sys.platform != "win32":
+            return path
+        if len(path) >= 3 and path[0] in ("/", "\\") and path[1].isalpha() and path[2] == ":":
+            path = path[1:]
+        if len(path) == 2 and path[0].isalpha() and path[1] == ":":
+            path = path + "\\"
+        return path
+
+    def _win_drives(self):
+        fn = getattr(os, "listdrives", None)
+        if fn is not None:
+            return fn()
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            return ["%c:\\" % (65 + i) for i in range(26) if mask & (1 << i)]
+        except Exception:
+            return ["%c:\\" % (65 + i) for i in range(26) if os.path.exists("%c:\\" % (65 + i))]
+
     def op_listdir(self, req, payload):
         path = req["path"]
+        if sys.platform == "win32" and path in ("", "/", "\\"):
+            out = [{"name": d, "type": "d", "size": 0, "mtime_ns": 0, "mode": 0o755}
+                   for d in self._win_drives()]
+            return {"path": "/", "entries": out}, b""
+        path = self._norm_win(path)
         show_hidden = req.get("show_hidden", False)
         out = []
         for name in os.listdir(path):
@@ -337,7 +364,7 @@ class Handler(object):
         return {"path": os.path.abspath(path), "entries": out}, b""
 
     def op_stat(self, req, payload):
-        p = req["path"]
+        p = self._norm_win(req["path"])
         st = _stat_or_none(p)
         if st is None:
             return {"exists": False}, b""
@@ -349,7 +376,12 @@ class Handler(object):
         """Recursive listing of `path` (file or dir). Returns entries with
         `rel` paths relative to dirname(path), so the top item keeps its name.
         Symlinks are reported (type l) but not followed."""
-        root = req["path"].rstrip("/") or "/"
+        root = req["path"]
+        if len(root) > 1:
+            stripped = root.rstrip("/\\")
+            if stripped:
+                root = stripped
+        root = self._norm_win(root)
         excludes = tuple(req.get("excludes", DEFAULT_EXCLUDES))
         follow = bool(req.get("follow_symlinks"))
         base = os.path.dirname(root)
@@ -359,10 +391,10 @@ class Handler(object):
         st = _stat_or_none(root, follow=True) or _stat_or_none(root, follow=False)
         if st is None:
             return {"exists": False, "entries": []}, b""
-        top = _entry(os.path.basename(root), st)
-        top["rel"] = _text(os.path.basename(root))
+        top = _entry(os.path.basename(root) or root, st)
+        top["rel"] = _text(os.path.basename(root) or root)
         out.append(top)
-        seen = set([(st.st_dev, st.st_ino)])
+        seen = set([(st.st_dev, st.st_ino)]) if st.st_ino else set()
         if top["type"] == "d":
             stack = [root]
             while stack:
@@ -370,7 +402,10 @@ class Handler(object):
                 try:
                     names = sorted(os.listdir(d))
                 except EnvironmentError as ex:
-                    out.append({"rel": _text(os.path.relpath(d, base)), "type": "err",
+                    rel_err = _text(os.path.relpath(d, base))
+                    if os.sep != "/":
+                        rel_err = rel_err.replace(os.sep, "/")
+                    out.append({"rel": rel_err, "type": "err",
                                 "error": str(ex)})
                     continue
                 for name in names:
@@ -383,15 +418,19 @@ class Handler(object):
                     if follow and _stat.S_ISLNK(st.st_mode):
                         st = _stat_or_none(full, follow=True) or st  # dangling: stays "l"
                     e = _entry(name, st)
-                    e["rel"] = _text(os.path.relpath(full, base))
+                    rel = _text(os.path.relpath(full, base))
+                    if os.sep != "/":
+                        rel = rel.replace(os.sep, "/")
+                    e["rel"] = rel
                     if e["type"] == "d":
-                        key = (st.st_dev, st.st_ino)
-                        if key in seen:  # symlink loop / already visited
+                        key = (st.st_dev, st.st_ino) if st.st_ino else None
+                        if key and key in seen:  # symlink loop / already visited
                             e["type"] = "l"
                             e["loop"] = True
                             out.append(e)
                             continue
-                        seen.add(key)
+                        if key:
+                            seen.add(key)
                         stack.append(full)
                     out.append(e)
         return {"exists": True, "entries": out}, b""
@@ -497,7 +536,7 @@ class Handler(object):
                 else:
                     resp["note"] = "hard-linked (%d links): using a temp file" % st.st_nlink
             return resp, b""
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BIN, 0o644)
         os.close(fd)
         return {"basis": None, "basis_size": 0, "partial": part}, b""
 
@@ -541,7 +580,7 @@ class Handler(object):
                         os.chmod(part, int(it["mode"]))
                     except EnvironmentError:
                         pass
-                os.rename(part, dst)
+                _replace(part, dst)
                 out.append("copied")
             except EnvironmentError as ex:
                 out.append("error: " + _errmsg(ex))
@@ -650,7 +689,7 @@ class Handler(object):
         want = req.get("sha1")
         if want and hashlib.sha1(data).hexdigest() != want:
             raise AgentError("block checksum mismatch on receive at offset %d" % off)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | O_BIN, 0o644)
         try:
             _write_at(fd, off, data)
         finally:
@@ -676,7 +715,7 @@ class Handler(object):
             except EnvironmentError:
                 pass  # Synology ACL shares often refuse chmod; not fatal
         if part and part != final:
-            os.rename(part, final)
+            _replace(part, final)
         return {}, b""
 
     # -- small-file batches (one round trip for many files) ------------------
@@ -753,7 +792,7 @@ class Handler(object):
                 if parent:
                     _makedirs(parent)
                 part = partial_name(final)
-                fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BIN, 0o644)
                 try:
                     _write_at(fd, 0, chunk)
                     if do_sync:
@@ -766,7 +805,7 @@ class Handler(object):
                         os.chmod(part, int(f["mode"]))
                     except EnvironmentError:
                         pass
-                os.rename(part, final)
+                _replace(part, final)
                 errors.append(None)
             except AgentError as ex:
                 errors.append(str(ex))
@@ -826,7 +865,9 @@ def _errmsg(ex):
 def serve(inp, out):
     h = Handler()
     write_frame(out, {"ok": True, "ready": True, "version": AGENT_VERSION,
-                      "python": platform.python_version(), "codecs": codec_info()})
+                      "python": platform.python_version(),
+                      "platform": sys.platform, "sep": os.sep,
+                      "codecs": codec_info()})
     while True:
         try:
             req, payload = read_frame(inp)

@@ -96,44 +96,7 @@ def legend():
     return t
 
 
-class JobQueue:
-    """Runs jobs one at a time (they would only fight over the link)."""
-
-    def __init__(self, on_change):
-        self.jobs = []
-        self.running = None
-        self.on_change = on_change
-        self._lock = threading.Lock()
-
-    def add(self, job):
-        job.on_finished = self._finished
-        with self._lock:
-            self.jobs.append(job)
-        self._kick()
-
-    def _finished(self, job):
-        with self._lock:
-            if job is self.running:
-                self.running = None
-        self._kick()
-        self.on_change(job)
-
-    def _kick(self):
-        with self._lock:
-            if self.running is not None:
-                return
-            for j in self.jobs:
-                if j.t_start is None and not j.cancelled:
-                    self.running = j
-                    j.start()
-                    return
-
-    def cancel(self, job):
-        if job.t_start is None:
-            job.cancelled = True
-            job.state = engine.J_CANCELLED
-        else:
-            job.cancel()
+from .queue import JobQueue
 
 
 # -- modals ---------------------------------------------------------------------
@@ -369,7 +332,7 @@ class Panel(Vertical):
         return self.cmdr.endpoint(self.ep_key)
 
     def join(self, name):
-        return posixpath.join(self.cwd, name)
+        return self.endpoint.join(self.cwd, name)
 
     def set_endpoint(self, key, path=None):
         self.ep_key = key
@@ -392,10 +355,10 @@ class Panel(Vertical):
         threading.Thread(target=work, daemon=True).start()
 
     def navigate(self, path, select=None):
-        path = posixpath.normpath(path if path.startswith("/") else
-                                  posixpath.join(self.cwd or "/", path))
+        ep = self.endpoint
+        path = ep.resolve_input(path, self.cwd or "")
         self._gen += 1
-        gen, ep, old = self._gen, self.endpoint, self.cwd
+        gen, old = self._gen, self.cwd
         self.status(f"listing {path}…")
 
         def work():
@@ -405,8 +368,8 @@ class Panel(Vertical):
             except Exception as ex:
                 self.cmdr.call_from_thread(self.status, f"⚠ {path}: {ex}", True)
                 return
-            if select is None and old and posixpath.dirname(old) == listing["path"]:
-                sel = posixpath.basename(old)
+            if select is None and old and ep.parent(old) == listing["path"]:
+                sel = ep.basename(old)
             else:
                 sel = select
             self.cmdr.call_from_thread(lambda: gen == self._gen and self._show(listing, sel))
@@ -418,14 +381,14 @@ class Panel(Vertical):
         dirs = sorted((e for e in ents if e["type"] == "d"), key=lambda e: e["name"].lower())
         files = sorted((e for e in ents if e["type"] != "d"), key=lambda e: e["name"].lower())
         self.entries = ([{"name": "..", "type": "up", "size": 0, "mtime_ns": 0}]
-                        if self.cwd != "/" else []) + dirs + files
+                        if not self.endpoint.is_root(self.cwd) else []) + dirs + files
         self.marked.clear()
         t = self.table
         t.clear()
         row = 0
         for i, e in enumerate(self.entries):
             t.add_row(*self._cells(e), key=str(i))
-            if select and e["name"] == select:
+            if select and (e["name"] == select or (self.endpoint.is_windows and e["name"].lower() == select.lower())):
                 row = i
         if self.entries:
             t.move_cursor(row=row)
@@ -443,7 +406,8 @@ class Panel(Vertical):
             style += " dim"
         name = ("/" if e["type"] == "d" else " ") + e["name"]
         size = "<DIR>" if e["type"] == "d" else fmt_bytes(e["size"])
-        mt = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["mtime_ns"] / 1e9))
+        mt = ("" if not e["mtime_ns"] else
+              time.strftime("%Y-%m-%d %H:%M", time.localtime(e["mtime_ns"] / 1e9)))
         return Text(name, style=style), Text(size, justify="right", style=style), mt
 
     def refresh_row(self, i):
@@ -482,8 +446,8 @@ class Panel(Vertical):
             self.navigate(self.join(e["name"]))
 
     def go_up(self):
-        if self.cwd and self.cwd != "/":
-            self.navigate(posixpath.dirname(self.cwd.rstrip("/")) or "/")
+        if self.cwd and not self.endpoint.is_root(self.cwd):
+            self.navigate(self.endpoint.parent(self.cwd))
 
     def refresh_listing(self):
         e = self.current()
@@ -511,6 +475,10 @@ class TransfersScreen(Screen):
                 Binding("p", "pause", "Pause/Resume"), Binding("c", "cancel_job", "Cancel job"),
                 Binding("left_square_bracket", "prev_job", "Prev job"),
                 Binding("right_square_bracket", "next_job", "Next job"),
+                Binding("plus,equals_sign", "inc_concurrent", "+Concurrent"),
+                Binding("minus", "dec_concurrent", "-Concurrent"),
+                Binding("less_than_sign,comma", "move_up", "Move up"),
+                Binding("greater_than_sign,full_stop", "move_down", "Move down"),
                 Binding("f", "follow", "Follow active")]
 
     def __init__(self, queue):
@@ -577,8 +545,43 @@ class TransfersScreen(Screen):
 
     def action_pause(self):
         j = self.job
-        if j and j.state in (engine.J_RUNNING, engine.J_PAUSED, engine.J_PLANNING):
+        if j is None:
+            return
+        if hasattr(self.queue, "toggle_pause"):
+            self.queue.toggle_pause(j)
+        elif j.state in (engine.J_RUNNING, engine.J_PAUSED, engine.J_PLANNING):
             j.set_paused(not j.paused)
+        self.tick()
+
+    def action_inc_concurrent(self):
+        if hasattr(self.queue, "set_max_concurrent"):
+            cur = getattr(self.queue, "max_concurrent", 1) or 1
+            self.queue.set_max_concurrent(min(16, cur + 1))
+            self.tick()
+
+    def action_dec_concurrent(self):
+        if hasattr(self.queue, "set_max_concurrent"):
+            cur = getattr(self.queue, "max_concurrent", 1) or 1
+            self.queue.set_max_concurrent(max(1, cur - 1))
+            self.tick()
+
+    def action_move_up(self):
+        j = self.job
+        if j is None or not hasattr(self.queue, "move"):
+            return
+        res = self.queue.move(j, -1)
+        if res:
+            self.idx = res[1]
+            self.tick()
+
+    def action_move_down(self):
+        j = self.job
+        if j is None or not hasattr(self.queue, "move"):
+            return
+        res = self.queue.move(j, 1)
+        if res:
+            self.idx = res[1]
+            self.tick()
 
     def action_cancel_job(self):
         if self.job:
@@ -653,15 +656,17 @@ class TransfersScreen(Screen):
         if j is None:
             summary.update("No transfers yet. Mark files and press F5 in the panels.")
             return
+        active_n = getattr(self.queue, "running_count", 0)
+        max_c = getattr(self.queue, "max_concurrent", 1)
         s = j.snapshot()
         frac = (s.bytes_same + s.bytes_done) / s.bytes_total if s.bytes_total else (
             1.0 if s.state == engine.J_DONE else 0.0)
         t = Text()
-        t.append(f"Job {self.idx + 1}/{len(self.queue.jobs)}  ", style="grey70")
+        t.append(f"Job {self.idx + 1}/{len(self.queue.jobs)}  (active {active_n}/{max_c})  ",
+                 style="grey70")
         t.append(s.title + "\n", style="bold")
         t.append_text(meter(frac, 50))
-        t.append(f" {frac * 100:5.1f}%  {engine.J_NAMES[s.state]}"
-                 f"{' (paused)' if j.paused else ''}\n")
+        t.append(f" {frac * 100:5.1f}%  {engine.J_NAMES[s.state]}\n")
         t.append(f"files {s.files_done} copied, {s.files_skipped} up to date, "
                  f"{s.files_failed} failed / {s.files_total}   "
                  f"sent {fmt_bytes(s.bytes_done)} of {fmt_bytes(s.bytes_needed)}"
@@ -671,7 +676,7 @@ class TransfersScreen(Screen):
             t.append(f" checksummed {fmt_bytes(s.hash_done)} of {fmt_bytes(s.hash_total)}   ")
         t.append(f"speed {fmt_bytes(s.rate)}/s   wire {fmt_bytes(s.wire_bytes)} "
                  f"({fmt_bytes(s.wire_rate)}/s)   elapsed {fmt_dur(s.elapsed)}   ")
-        if s.state in (engine.J_DONE, engine.J_FAILED, engine.J_CANCELLED):
+        if s.state in engine.J_TERMINAL:
             t.append("finished", style="bold")
         else:
             t.append(f"ETA {'≥' if s.eta_lower_bound else ''}{fmt_dur(s.eta)}", style="bold")
@@ -792,14 +797,17 @@ class Commander(App):
         self.hosts = ssh_config_hosts()
         self.opts = engine.Options()
         self._zstd_declined = set()   # hosts the user chose gzip for (this session)
-        self.queue = JobQueue(lambda j: self.call_from_thread(self._job_done, j))
+        self.queue = JobQueue(max_concurrent=1,
+                              on_finished=lambda j: self.call_from_thread(self._job_done, j))
         self._init = [self._parse(left) if left else (LOCAL, os.getcwd()),
                       self._parse(right) if right else (LOCAL, str(os.path.expanduser("~")))]
         self.active = None
 
     @staticmethod
     def _parse(spec):
-        if ":" in spec and not spec.startswith(("/", ".", "~")):
+        win_drive = (len(spec) >= 2 and spec[1] == ":" and spec[0].isalpha()
+                     and (len(spec) == 2 or spec[2] in ("\\", "/")))
+        if ":" in spec and not spec.startswith(("/", ".", "~")) and not win_drive:
             host, path = spec.split(":", 1)
             return host, path or None
         return LOCAL, os.path.abspath(os.path.expanduser(spec))
@@ -913,6 +921,9 @@ class Commander(App):
 
     def action_mkdir(self):
         p = self.active
+        if p.endpoint.is_windows and p.endpoint.normpath(p.cwd) == "/":
+            self.notify("Select a drive or folder first.", severity="warning")
+            return
         self.push_screen(Ask(f"New directory in {p.cwd}:"),
                          lambda v: v and v.strip() and self._op(
                              p, "mkdir", lambda s: s.mkdir(p.join(v.strip()))))
@@ -926,7 +937,7 @@ class Commander(App):
 
         def done(v):
             if v and v.strip() and v.strip() != e["name"]:
-                new = posixpath.join(p.cwd, v.strip())
+                new = p.endpoint.join(p.cwd, v.strip())
                 self._op(p, "rename", lambda s: s.rename(old, new))
         self.push_screen(Ask(f"Rename {e['name']} to:", e["name"]), done)
 
@@ -935,7 +946,7 @@ class Commander(App):
         paths = p.selected_paths()
         if not paths:
             return
-        names = "\n".join("  " + posixpath.basename(x) for x in paths[:10])
+        names = "\n".join("  " + p.endpoint.basename(x) for x in paths[:10])
         if len(paths) > 10:
             names += f"\n  … and {len(paths) - 10} more"
 
@@ -962,9 +973,13 @@ class Commander(App):
             target, opts = res
             self.opts = opts
             src_ep, dst_ep = self.endpoint(src.ep_key), self.endpoint(dst.ep_key)
+            dst_path = dst_ep.resolve_input(target, dst.cwd) if target.strip() else dst.cwd
+            if dst_ep.is_windows and dst_ep.normpath(dst_path) == "/":
+                self.notify("Select a drive or folder first.", severity="warning")
+                return
 
             def start(o):
-                job = engine.Job(src_ep, paths, dst_ep, target or dst.cwd, o)
+                job = engine.Job(src_ep, paths, dst_ep, dst_path, o)
                 job.dst_key = dst.ep_key
                 self.queue.add(job)
                 src.marked.clear()
@@ -1047,14 +1062,18 @@ class Commander(App):
         sev = "information" if s.state == engine.J_DONE else "error"
         self.notify(f"{engine.J_NAMES[s.state]}: {job.title}", severity=sev)
         for p in (self.left, self.right):
-            if p.ep_key == getattr(job, "dst_key", None) and p.cwd and (
-                    p.cwd == job.dst_dir or p.cwd.startswith(job.dst_dir.rstrip("/") + "/")):
-                p.refresh_listing()
+            if p.ep_key == getattr(job, "dst_key", None) and p.cwd:
+                ep = p.endpoint
+                cwd = ep.normpath(p.cwd)
+                dst = ep.normpath(job.dst_dir)
+                if cwd == dst or cwd.startswith(dst.rstrip("/\\") + ep.pathmod.sep):
+                    p.refresh_listing()
 
     def _strip(self):
         strip = self.query_one("#striptext", Static)
         sg = self.query_one("#stripgraph", Static)
-        j = self.queue.running or (self.queue.jobs[-1] if self.queue.jobs else None)
+        active = getattr(self.queue, "active_jobs", None) or []
+        j = active[0] if active else (self.queue.jobs[-1] if self.queue.jobs else None)
         if j is None:
             strip.update(Text("No transfers. Mark files (Space), F5 to copy, F9 for details.",
                               style="grey50"))
@@ -1062,9 +1081,18 @@ class Commander(App):
             return
         s = j.snapshot()
         frac = (s.bytes_same + s.bytes_done) / s.bytes_total if s.bytes_total else 0
-        queued = sum(1 for x in self.queue.jobs if x.t_start is None and not x.cancelled)
+        queued = getattr(self.queue, "queued_count", 0)
+        max_c = getattr(self.queue, "max_concurrent", 1)
+        extra = []
+        if len(active) > 1:
+            extra.append(f"+{len(active) - 1} running")
+        if queued:
+            extra.append(f"{queued} queued")
+        if max_c > 1:
+            extra.append(f"max {max_c}")
+        suffix = f"   ({', '.join(extra)})" if extra else ""
         t = Text()
-        t.append(s.title[:100] + (f"   (+{queued} queued)" if queued else "") + "\n")
+        t.append(s.title[:100] + suffix + "\n")
         t.append_text(meter(frac, 40))
         t.append(f" {frac * 100:5.1f}%  {engine.J_NAMES[s.state]}  "
                  f"{fmt_bytes(s.rate)}/s  ETA {'≥' if s.eta_lower_bound else ''}{fmt_dur(s.eta)}"
@@ -1074,8 +1102,8 @@ class Commander(App):
         sg.update(graph(rate_history(j), max(10, sg.size.width), 3))
 
     async def action_quit(self):
-        running = [j for j in self.queue.jobs if j.t_start and not j.cancelled and j.state in
-                   (engine.J_RUNNING, engine.J_PAUSED, engine.J_PLANNING)]
+        running = [j for j in self.queue.jobs
+                   if j.t_start and not j.cancelled and j.state not in engine.J_TERMINAL]
         if running and os.environ.get("RC_NO_CONFIRM", "") not in ("", "0"):
             for j in running:
                 j.cancel()
@@ -1089,8 +1117,12 @@ class Commander(App):
                 for j in running:
                     j.cancel()
                 self.exit()
-        self.push_screen(Confirm("A transfer is running. Cancel it and quit?\n"
-                                 "(Partial files are kept; rerun to resume.)"), done)
+        msg = (f"{len(running)} transfers are running. Cancel them and quit?\n"
+               "(They can be resumed later: partial files are kept.)"
+               if len(running) > 1 else
+               "A transfer is running. Cancel it and quit?\n"
+               "(Partial files are kept; rerun to resume.)")
+        self.push_screen(Confirm(msg), done)
 
     def on_unmount(self):
         for ep in self.endpoints.values():

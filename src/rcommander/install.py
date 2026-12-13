@@ -4,15 +4,18 @@ macOS: ~/Applications/rsync-commander.app, a small bundle whose executable is a
        shell script that runs this checkout through uv. It can go in Spotlight,
        the Dock and Launchpad.
 Linux: ~/.local/share/applications/rsync-commander.desktop plus a hicolor icon.
+Windows: %APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\rsync-commander.lnk
+         plus %LOCALAPPDATA%\\rsync-commander\\rsync-commander.ico.
 
-The launcher runs `uv run --project <this checkout>`, so it always uses the
-current code. Run install-app again if the checkout moves.
+The launcher runs `uv run --project <this checkout>` (or the installed tool),
+so it always uses the current code. Run install-app again if the checkout moves.
 """
 
 import os
 import plistlib
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -105,17 +108,82 @@ def install_linux():
     return desk
 
 
+def _write_ico_fallback(png_path, dest):
+    """Stdlib-only PNG-in-ICO wrapper for CLI-only installs without PySide6."""
+    data = Path(png_path).read_bytes()
+    header = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(data), 22)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(header + entry + data)
+
+
+def install_windows():
+    data_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / NAME
+    data_dir.mkdir(parents=True, exist_ok=True)
+    ico = data_dir / f"{NAME}.ico"
+    try:
+        from PySide6.QtGui import QGuiApplication
+        from .gui.icon import write_ico
+        _app = QGuiApplication.instance() or QGuiApplication([NAME])  # noqa: F841
+        write_ico(ico)
+    except ImportError:
+        _write_ico_fallback(ASSETS / "icon.png", ico)
+
+    if getattr(sys, "frozen", False):
+        target = sys.executable
+        args = ""
+    else:
+        exe = shutil.which(NAME)
+        if exe:
+            target = exe
+            args = ""
+        else:
+            cmd = _launch_cmd()
+            target = cmd[0]
+            args = subprocess.list2cmdline(cmd[1:])
+
+    start_menu = (Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+                  / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    start_menu.mkdir(parents=True, exist_ok=True)
+    lnk = start_menu / f"{NAME}.lnk"
+
+    def ps_q(s):
+        return "'" + str(s).replace("'", "''") + "'"
+
+    ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({ps_q(lnk)}); "
+        f"$sc.TargetPath = {ps_q(target)}; "
+        f"$sc.Arguments = {ps_q(args)}; "
+        f"$sc.IconLocation = {ps_q(f'{ico},0')}; "
+        "$sc.Description = 'Dual-panel file commander with block-level ssh sync'; "
+        "$sc.Save()"
+    )
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+    return lnk
+
+
 def install_app():
     if sys.platform == "darwin":
         return install_macos()
     if sys.platform.startswith("linux"):
         return install_linux()
+    if sys.platform == "win32":
+        return install_windows()
     raise SystemExit(f"unsupported platform {sys.platform}")
 
 
 def install_cli(bindir="~/.local/bin"):
     """Symlink the running binary into bindir. Meant for frozen builds (the .app or
     AppImage). In a checkout, `uv tool install .` is the better option."""
+    if sys.platform == "win32":
+        if getattr(sys, "frozen", False):
+            d = Path(bindir).expanduser()
+            d.mkdir(parents=True, exist_ok=True)
+            shim = d / f"{NAME}.cmd"
+            shim.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8")
+            return f"installed {shim} -> {sys.executable}"
+        raise SystemExit("on Windows from a checkout, run .\\install.ps1 (or `uv tool install -e .[gui]`)")
     if getattr(sys, "frozen", False):
         target = Path(os.environ.get("APPIMAGE") or sys.executable)
     else:

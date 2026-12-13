@@ -1,6 +1,5 @@
 """NAS-to-NAS: same box copies on the box; different boxes push directly."""
 import os
-import shlex
 
 import pytest
 
@@ -22,7 +21,7 @@ def run(src_ep, srcs, dst_ep, dst, **kw):
 
 def local_peer(python):
     """What a source box would run to reach the peer: here, a local agent."""
-    return ["sh", "-c", f"{shlex.quote(python)} -u -c {shlex.quote(BOOTSTRAP)} {len(AGENT_SRC)}"]
+    return [python, "-E", "-u", "-c", BOOTSTRAP, str(len(AGENT_SRC))]
 
 
 def test_same_box_copies_on_the_box(tmp_path):

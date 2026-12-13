@@ -9,12 +9,13 @@ block-map cells (identical / sent / in flight / pending) along the bottom.
 
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QIcon, QImage, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient)
 
@@ -132,9 +133,67 @@ def app_icon():
     return icon
 
 
+def _pack_ico(frames):
+    """Pack [(size, png_bytes), ...] into a Vista+ PNG-in-ICO byte stream."""
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    offset = 6 + 16 * len(frames)
+    entries = []
+    blobs = []
+    for s, data in frames:
+        dim = 0 if s >= 256 else s
+        entries.append(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
+        blobs.append(data)
+        offset += len(data)
+    return header + b"".join(entries) + b"".join(blobs)
+
+
+def write_ico(dest, sizes=(16, 32, 48, 64, 128, 256)):
+    """Render the icon at multiple sizes and save a Windows .ico file."""
+    frames = []
+    for s in sizes:
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        render(s).save(buf, "PNG")
+        frames.append((s, bytes(buf.data())))
+        buf.close()
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(_pack_ico(frames))
+    return dest
+
+
+def write_ico_from_png(png_path, dest):
+    """Wrap an existing PNG (e.g. 256+ px) into a single-frame .ico without Qt."""
+    png = Path(png_path).read_bytes()
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(_pack_ico([(256, png)]))
+    return dest
+
+
+def write_msix_assets(dest_dir):
+    """Render Microsoft Store / MSIX logo PNGs into `dest_dir`."""
+    out = Path(dest_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, size in (
+        ("StoreLogo.png", 50),
+        ("Square44x44Logo.png", 44),
+        ("Square150x150Logo.png", 150),
+    ):
+        render(size).save(str(out / name))
+    wide = QImage(310, 150, QImage.Format_ARGB32_Premultiplied)
+    wide.fill(QColor("#16233b"))
+    p = QPainter(wide)
+    p.drawImage((310 - 130) // 2, (150 - 130) // 2, render(130))
+    p.end()
+    wide.save(str(out / "Wide310x150Logo.png"))
+    return out
+
+
 def write_assets():
     ASSETS.mkdir(exist_ok=True)
     render(1024).save(str(ASSETS / "icon.png"))
+    write_ico(ASSETS / "icon.ico")
     if sys.platform == "darwin" and shutil.which("iconutil"):
         with tempfile.TemporaryDirectory() as tmp:
             iset = Path(tmp) / "icon.iconset"

@@ -1,6 +1,6 @@
 # rsync-commander
 
-A dual-panel (Norton Commander style) file manager for macOS and Linux. It syncs
+A dual-panel (Norton Commander style) file manager for macOS, Linux, and Windows. It syncs
 big files (astrophotography subs, stacks) between local disks and NAS boxes over
 ssh. Every block is checksummed, only out-of-date blocks are sent, and the
 transfer view shows every block of every file.
@@ -31,6 +31,10 @@ Download from [Releases](https://github.com/2bitoperations/rsync-commander/relea
 - **Headless Linux**: `rsync-commander-cli-<ver>-linux-<arch>` (AppImage or tarball)
   has the TUI, batch and copy without Qt. It's small and runs on glibc 2.35+ on both
   arches, which includes Raspberry Pi OS bookworm.
+- **Windows**: `rsync-commander-<ver>-windows-x64-install.exe` (graphical per-user Inno Setup
+  wizard, installs to Installed Apps / Add-Remove Programs), `rsync-commander-<ver>-windows-x64.zip`
+  (portable bundle with `install.cmd`/`install.ps1` and `uninstall.cmd`/`uninstall.ps1` + Add/Remove Programs support),
+  or `rsync-commander-<ver>-windows-x64.msix` (Microsoft Store-ready MSIX package). Both installers handle VC++ runtime checks if needed.
 
 The one binary is the GUI with no arguments and the full CLI with arguments.
 `rsync-commander install-cli` symlinks it into `~/.local/bin`. From the macOS app run
@@ -44,12 +48,22 @@ PATH as an editable `uv tool` install, so it always runs this checkout, and adds
 application-menu launcher with icon. If uv is missing, it offers to install it.
 `--no-gui` installs the CLI only, and `--uninstall` removes everything.
 
+On Windows, `.\install.cmd` installs a checkout in dev mode (wrapping `install.ps1` with
+`-ExecutionPolicy Bypass`): puts `rsync-commander` on your PATH as an editable `uv tool`,
+adds a Start Menu shortcut with icon, and registers an Add/Remove Programs uninstall entry
+(`-NoGui` for CLI only, `-Uninstall` to remove). End users installing a release zip run its
+bundled `.\install.cmd` instead (no `uv` required).
+
 ### Building the installers
 
-`packaging/build_macos.sh` builds the `.app` and `.dmg`, and `packaging/build_linux.sh`
-builds the AppImage and tarball. Both use PyInstaller via the `build` dependency group.
-CI (`.github/workflows/build.yml`) tests and builds macOS arm64, Linux x86_64 and Linux
-aarch64 on every push. Pushing a `v*` tag publishes a release. For signed and notarized
+`packaging/build_macos.sh` builds the `.app` and `.dmg`, `packaging/build_linux.sh`
+builds the AppImage and tarball, and `packaging/build_windows.ps1` builds the `.zip`
+(with `packaging/windows/{install,uninstall}.{cmd,ps1}`), Inno Setup graphical
+`-install.exe` (from `packaging/windows/installer.iss`), and Store-ready `.msix`
+(via `makeappx.exe` and `packaging/windows/AppxManifest.xml.in`). All use PyInstaller via
+the `build` dependency group. CI (`.github/workflows/build.yml`) tests on Linux and Windows,
+builds macOS arm64, Linux x86_64/aarch64, and Windows x64 on every push to `main`,
+and automatically bumps the patch version tag and publishes a GitHub Release. For signed and notarized
 macOS builds, add these repo secrets:
 
 - `MACOS_CERT_P12` (base64 of a Developer ID Application `.p12`)
@@ -71,7 +85,8 @@ macOS builds, add these repo secrets:
     Off skips files whose size and mtime already match.
   - **Streams**: the number of parallel ssh connections.
   - **Block size** and **wire compression**.
-- The transfer pane shows the queue (jobs run one at a time) and, for the selected job:
+- The transfer pane shows the queue (runtime-configurable concurrent jobs, per-job
+  pause/resume in any queue position, and up/down reordering) and, for the selected job:
   - totals, checksum progress, speed (data and on-the-wire), elapsed time and ETA;
   - what each stream is doing, with a progress bar for the block it is on;
   - a per-file table;
@@ -138,7 +153,8 @@ F7 mkdir, F8 delete, F9 transfers, F10 quit. The mouse works too, and the footer
 Progress uses btop-style `■` meters, with the gradient laid across the full width,
 and a braille speed graph. **F9** opens the transfer detail: totals, checksum meter,
 a meter per stream for the block it is on, per-file meters, and a block map of the
-active file (`f` follows the active file, `[` `]` switch jobs, `p` pauses, `c` cancels).
+active file (`f` follows the active file, `[` `]` switch jobs, `p` pauses/resumes any
+job, `+`/`-` adjust concurrent jobs, `<`/`>` reorder jobs, `c` cancels).
 
 ## Batch profiles
 

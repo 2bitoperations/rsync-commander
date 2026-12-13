@@ -56,7 +56,7 @@ def _profile(tmp_path, compression):
     src.mkdir(exist_ok=True)
     (src / "a.fits").write_bytes(b"x" * 5000)
     p = tmp_path / "p.toml"
-    p.write_text(f'dest = "{tmp_path}/dst"\n[[source]]\npath = "{src}"\n'
+    p.write_text(f'dest = "{tmp_path.as_posix()}/dst"\n[[source]]\npath = "{src.as_posix()}"\n'
                  f'[options]\ncompression = "{compression}"\n')
     return p
 
@@ -96,7 +96,7 @@ def test_tui_zstd_prompt(tmp_path, monkeypatch, choice):
             app._ensure_zstd(LocalEndpoint(), rem, z, started.append)
             for _ in range(50):
                 await pilot.pause(0.1)
-                if isinstance(app.screen, Choice):
+                if isinstance(app.screen, Choice) and app.screen.query(f"#{choice}"):
                     break
             assert isinstance(app.screen, Choice)
             assert "oldbox" in app.screen.text
